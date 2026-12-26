@@ -159,6 +159,9 @@ local CONFIG = {
 
     -- ▸ Perfect Swap (Todo): especial → espera → M1
     SwapRemotePath       = { "Knit", "Knit", "Services", "TodoService", "RE", "RightActivated" },
+    -- M1 do Todo, capturado no Cobalt (chamado pelo KnitRunClient): FireServer(false, nil)
+    PunchRemotePath      = { "Knit", "Knit", "Services", "TodoService", "RE", "Activated" },
+    PunchArgs            = table.pack(false, nil),
     SwapDelay            = 0.22,  -- entre o especial e o M1
     SwapDelayOptions     = { 0.20, 0.22, 0.25 }, -- valores que o botão do menu alterna
     SwapCooldown         = 0.5,   -- evita disparo duplo
@@ -1679,7 +1682,13 @@ local function SwapPunch()
             local look = State.SmoothedFaceDir
             if look then SnapLockCamera(look) end
         end
-        SimulateClick()
+        -- Soco direto no remote; sem ele (ou se der erro), cai no clique simulado
+        local remote = ResolveRemote({ CONFIG.PunchRemotePath })
+        local sent = remote ~= nil and pcall(function()
+            remote:FireServer(table.unpack(CONFIG.PunchArgs, 1, CONFIG.PunchArgs.n))
+        end)
+        if not sent then SimulateClick() end
+        if CONFIG.DodgeDebug then print("[Swap] M1 via " .. (sent and "remote" or "clique")) end
     end
     task.delay(CONFIG.SwapCooldown, function() State.SwapBusy = false end)
 end
