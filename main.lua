@@ -147,12 +147,23 @@ local CONFIG = {
     SecondThreatTimeout  = 3.0,  -- segundos sem novo dano antes de sumir a seta
     SecondThreatRange    = 120,  -- distância máxima pra considerar segundo atacante
 
-    -- ▸ Auto Black Flash (dash pras costas + combo do "3")
+    -- ▸ Auto Black Flash (teleporte pras costas + combo do "3")
     BFKey                = Enum.KeyCode.Three, -- tecla do black flash no jogo
-    BFGap                = 0.28,  -- intervalo entre os dois toques
-    BFCooldown           = 0.6,   -- cooldown entre chains
-    BFRange              = 60,    -- alcance pra pegar alvo quando não tá lockado
+    BFPressLead          = 0.05,  -- espera após o teleporte (posição replicar pro server)
+    BFGap                = 0.28,  -- tempo entre o INÍCIO do 1º toque e o do 2º
+    BFBehindDistance     = 3.5,   -- studs atrás do alvo no teleporte
+    BFCooldown           = 0.6,   -- cooldown entre chains manuais
+    BFAutoInterval       = 3.0,   -- intervalo mínimo entre chains no modo Auto
+    BFRange              = 60,    -- alcance pra pegar alvo sem lock / disparar no Auto
     BFAutoKey            = Enum.KeyCode.V, -- tecla pra disparar o chain manualmente
+
+    -- ▸ Perfect Swap (Todo): especial → espera → M1
+    SwapRemotePath       = { "Knit", "Knit", "Services", "TodoService", "RE", "RightActivated" },
+    SwapDelay            = 0.22,  -- entre o especial e o M1
+    SwapDelayOptions     = { 0.20, 0.22, 0.25 }, -- valores que o botão do menu alterna
+    SwapCooldown         = 0.5,   -- evita disparo duplo
+    SwapKey              = Enum.KeyCode.H,
+    DefaultSwapPos       = UDim2.new(1, -215, 0.78, 0),
 
     -- ▸ Auto Dodge (Haruta = M1 no impacto | Charles = perfect block no impacto)
     AutoDodge            = false,
@@ -280,11 +291,19 @@ local State = {
     Dashing              = false,
     SavedDashLeftPos     = nil,
     SavedDashRightPos    = nil,
+    SavedSwapPos         = nil,
 
     -- Black flash
     BFActive             = false,
     BFLastTime           = 0,
     AutoBF               = false,
+
+    -- Perfect swap (Todo)
+    PerfectSwap          = false,   -- M1 automático quando VOCÊ usa o especial
+    SwapBusy             = false,
+    SwapRemote           = nil,
+    SwapArgs             = nil,     -- args do último especial usado manualmente
+    HasHook              = false,
 
     -- Auto dodge
     DodgeChar            = "auto",   -- "auto" | "haruta" | "charles"
@@ -856,8 +875,9 @@ local function SimulateClick()
         mouse1click()
     elseif VirtualInput then
         pcall(function()
-            VirtualInput:SendMouseButtonEvent(0, 0, 0, true, game, 1)
-            VirtualInput:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+            local c = Camera.ViewportSize / 2
+            VirtualInput:SendMouseButtonEvent(c.X, c.Y, 0, true, game, 1)
+            VirtualInput:SendMouseButtonEvent(c.X, c.Y, 0, false, game, 1)
         end)
     end
 end
@@ -1308,12 +1328,12 @@ CycleTarget = function(direction)
 end
 
 -- ══════════════════════════════════════════════════════
--- DASH GUIADO PRAS COSTAS (reutilizado por SideDash e Black Flash)
+-- DASH GUIADO PRAS COSTAS (usado pelo SideDash)
 -- ══════════════════════════════════════════════════════
 -- Persegue o ponto às costas de `targetRoot` a cada frame (funciona com o alvo
 -- em movimento), arca pelo lado `side` e para no raio, encarando o inimigo.
--- Chama onArrive() ao chegar. Retorna false se não pôde iniciar.
-local function DashBehindTarget(targetRoot, side, onArrive)
+-- Retorna false se não pôde iniciar.
+local function DashBehindTarget(targetRoot, side)
     if State.Dashing or not State.Root or not targetRoot or not targetRoot.Parent then
         return false
     end
@@ -1343,7 +1363,6 @@ local function DashBehindTarget(targetRoot, side, onArrive)
             end
         end
         task.delay(CONFIG.DashCooldown, function() State.Dashing = false end)
-        if faceEnemy and onArrive then onArrive() end
     end
 
     Conn("Dash", RunService.Heartbeat:Connect(function()
@@ -1434,20 +1453,9 @@ local function SideDash(side) -- side: -1 esquerda, +1 direita
 end
 
 -- ══════════════════════════════════════════════════════
--- AUTO BLACK FLASH (dash pras costas + combo do "3")
+-- AUTO BLACK FLASH (teleporte pras costas + combo do "3")
 -- ══════════════════════════════════════════════════════
--- Helper único de input de tecla (isolado, sob pcall) — não mexe em câmera/mouse
-local function TapKey(keyCode)
-    pcall(function()
-        if VirtualInput then
-            VirtualInput:SendKeyEvent(true, keyCode, false, game)
-            task.wait(0.03)
-            VirtualInput:SendKeyEvent(false, keyCode, false, game)
-        end
-    end)
-end
-
--- Segura uma tecla por `dur` segundos (Charles bloqueia segurando F)
+-- Segura uma tecla por `dur` segundos, sob pcall (não mexe em câmera/mouse)
 local function HoldKey(keyCode, dur)
     task.spawn(function()
         pcall(function()
@@ -1460,11 +1468,51 @@ local function HoldKey(keyCode, dur)
     end)
 end
 
--- Combo: aperta 3 → espera 0.28s → aperta 3
-local function DoBlackFlashCombo()
-    TapKey(CONFIG.BFKey)
-    task.wait(CONFIG.BFGap)
-    TapKey(CONFIG.BFKey)
+-- Vetor horizontal unitário (nil se degenerado)
+local function FlatUnit(v)
+    local flat = Vector3.new(v.X, 0, v.Z)
+    if flat.Magnitude < 0.1 then return nil end
+    return flat.Unit
+end
+
+-- Põe a câmera do hard lock no lugar NA HORA. Sem isso ela atravessa os dois
+-- personagens depois do teleporte e a tela parece travar.
+local function SnapLockCamera(lookDir)
+    if not State.IsLocked or State.LockMode ~= "hard" or not State.Root then return end
+    State.SmoothCamDist = nil
+    State.OrbitalOffset = 0
+    local pos = State.Root.Position
+    local camPos = pos - lookDir * CONFIG.CameraDistance + Vector3.new(0, CONFIG.CameraHeight, 0)
+    local focus = pos:Lerp(pos + lookDir * CONFIG.BFBehindDistance, CONFIG.LookAtBias)
+    local right = CFrame.lookAt(camPos, focus).RightVector
+    Camera.CFrame = CFrame.lookAt(camPos + right * CONFIG.CameraShoulderOffset.X, focus)
+end
+
+-- Teleporte instantâneo pras costas do alvo, já virado pra ele
+local function TeleportBehind(targetRoot)
+    local root = State.Root
+    if not root or not targetRoot or not targetRoot.Parent then return false end
+
+    local targetPos = targetRoot.Position
+    local forward = FlatUnit(targetRoot.CFrame.LookVector) or FlatUnit(targetPos - root.Position)
+    if not forward then return false end
+
+    -- Parede nas costas do alvo: encurta pra não entrar nela
+    local offset = -forward * CONFIG.BFBehindDistance
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = GetAllCharactersCached()
+    local hit = workspace:Raycast(targetPos, offset, params)
+    if hit then
+        offset = -forward * math.max((hit.Position - targetPos).Magnitude - 1.5, 1)
+    end
+
+    local goal = targetPos + offset
+    root.CFrame = CFrame.lookAt(goal, goal + forward)
+    root.AssemblyLinearVelocity = Vector3.zero
+    State.SmoothedFaceDir = forward
+    SnapLockCamera(forward)
+    return true
 end
 
 -- Alvo do black flash: o lock atual, senão o inimigo mais próximo no range
@@ -1484,33 +1532,39 @@ local function GetBFTarget()
     return best
 end
 
--- Chain completa: contorna pras costas e dá o black flash.
--- Guard State.BFActive + cooldown impedem reentrância (o que "bugava a tela").
+-- Chain completa: teleporta pras costas → 3 → BFGap → cola nas costas de novo → 3.
+-- Guard State.BFActive + cooldown impedem reentrância.
 local function AutoBlackFlash()
-    if State.BFActive or not CONFIG.SystemEnabled or not State.Root then return end
+    if State.BFActive or State.SwapBusy or not CONFIG.SystemEnabled then return end
+    if not State.Root or not State.Hum or State.Hum.Health <= 0 then return end
     if tick() - State.BFLastTime < CONFIG.BFCooldown then return end
 
     local targetRoot = GetBFTarget()
-    if not targetRoot then return end
+    if not targetRoot or not TeleportBehind(targetRoot) then return end
 
     State.BFActive = true
     State.BFLastTime = tick()
 
-    local fired = false
-    local function fire()
-        if fired then return end
-        fired = true
-        task.spawn(function()
-            DoBlackFlashCombo()
-            State.BFLastTime = tick()
+    task.delay(CONFIG.BFPressLead, function()
+        HoldKey(CONFIG.BFKey, 0.03)
+        task.delay(CONFIG.BFGap, function()
+            if CONFIG.SystemEnabled and State.Hum and State.Hum.Health > 0 then
+                TeleportBehind(targetRoot)
+                HoldKey(CONFIG.BFKey, 0.03)
+            end
             State.BFActive = false
         end)
-    end
+    end)
+end
 
-    -- Dash pras costas; ao chegar, dispara o combo. Se não pôde dashar, dispara já.
-    if not DashBehindTarget(targetRoot, nil, fire) then
-        fire()
-    end
+-- Modo Auto: só no alvo lockado e dentro do alcance, sem metralhar a chain
+local function AutoBlackFlashTick()
+    if not State.AutoBF or not State.IsLocked then return end
+    if tick() - State.BFLastTime < CONFIG.BFAutoInterval then return end
+    local root, targetRoot = State.Root, State.CachedTargetRoot
+    if not root or not targetRoot then return end
+    if (root.Position - targetRoot.Position).Magnitude > CONFIG.BFRange then return end
+    AutoBlackFlash()
 end
 
 -- ══════════════════════════════════════════════════════
@@ -1611,6 +1665,55 @@ local function AutoFaceAttacker(enemyRoot)
     end
 end
 
+-- ══════════════════════════════════════════════════════
+-- PERFECT SWAP (Todo): especial → SwapDelay → M1
+-- ══════════════════════════════════════════════════════
+local function SwapPunch()
+    if CONFIG.SystemEnabled and State.Hum and State.Hum.Health > 0 then
+        if State.IsLocked and State.CachedTargetRoot then
+            -- A troca teleporta o alvo: zera a predição (senão a câmera chicoteia)
+            State.TargetVelocity = Vector3.zero
+            State.SmoothedPrediction = Vector3.zero
+            State.LastTargetPos = nil
+            AutoFaceAttacker(State.CachedTargetRoot)
+            local look = State.SmoothedFaceDir
+            if look then SnapLockCamera(look) end
+        end
+        SimulateClick()
+    end
+    task.delay(CONFIG.SwapCooldown, function() State.SwapBusy = false end)
+end
+
+-- Chamado também de dentro do hook: NÃO pode fazer namecall (obj:Metodo()) aqui
+local function ScheduleSwapPunch()
+    if State.SwapBusy then return end
+    State.SwapBusy = true
+    task.delay(CONFIG.SwapDelay, SwapPunch)
+end
+
+-- Botão/tecla: usa o especial E soca
+local function PerfectSwap()
+    if State.SwapBusy or State.BFActive or not CONFIG.SystemEnabled then return end
+    if not State.Hum or State.Hum.Health <= 0 then return end
+    local remote = ResolveRemote({ CONFIG.SwapRemotePath })
+    if not remote then
+        warn("[Swap] RightActivated não encontrado (está jogando de Todo?)")
+        return
+    end
+
+    -- Marca SwapBusy ANTES do FireServer pro hook não agendar um 2º soco
+    ScheduleSwapPunch()
+    local ok, err = pcall(function()
+        local a = State.SwapArgs
+        if a then
+            remote:FireServer(table.unpack(a, 1, a.n))
+        else
+            remote:FireServer()
+        end
+    end)
+    if not ok then warn("[Swap] falha no especial: " .. tostring(err)) end
+end
+
 -- ── Captura automática do remote (aprende/espiona observando VOCÊ bloquear/socar) ──
 -- Descreve args de forma legível pro debug (só primitivos; resto vira o tipo)
 local function DescribeArgs(args)
@@ -1640,6 +1743,15 @@ local function InstallRemoteCapture()
         end
         local old
         old = hookmetamethod(game, "__namecall", function(self, ...)
+            -- Perfect Swap: você usou o especial → guarda os args e agenda o M1
+            if self == State.SwapRemote and not State.SwapBusy and getnamecallmethod() == "FireServer" then
+                State.SwapArgs = table.pack(...)
+                if CONFIG.DodgeDebug then
+                    local args = State.SwapArgs
+                    task.defer(function() print("[Swap][spy] RightActivated" .. DescribeArgs(args)) end)
+                end
+                if State.PerfectSwap and CONFIG.SystemEnabled then ScheduleSwapPunch() end
+            end
             if ArmCapture and tick() < ArmExpiry then
                 local ok, method = pcall(getnamecallmethod)
                 if ok and (method == "FireServer" or method == "InvokeServer") then
@@ -1650,14 +1762,19 @@ local function InstallRemoteCapture()
                     -- instante real da ação, já que muitos jogos disparam no impacto/soltar, não no clique)
                     if ArmCapture == "m1" then State.M1Action = action else State.BlockAction = action end
                     if CONFIG.DodgeDebug then
-                        local nm = "?"; pcall(function() nm = self:GetFullName() end)
-                        print(string.format("[Dodge][spy] %s #%d: %s:%s%s",
-                            ArmCapture, #list, nm, method, DescribeArgs(action.args)))
+                        -- fora do hook: um namecall aqui trocaria o método da chamada original
+                        local kind, index = ArmCapture, #list
+                        task.defer(function()
+                            local nm = "?"; pcall(function() nm = self:GetFullName() end)
+                            print(string.format("[Dodge][spy] %s #%d: %s:%s%s",
+                                kind, index, nm, method, DescribeArgs(action.args)))
+                        end)
                     end
                 end
             end
             return old(self, ...)
         end)
+        State.HasHook = true
     end)
 end
 
@@ -2012,6 +2129,14 @@ end
 -- ══════════════════════════════════════════════════════
 local MiniBlackFlashBtn = nil
 
+local function AutoBFLabel()
+    return State.AutoBF and "Auto BF (com lock): ON" or "Auto BF (com lock): OFF"
+end
+
+local function SwapDelayLabel()
+    return string.format("Delay do M1: %.2fs", CONFIG.SwapDelay)
+end
+
 local function BuildUI()
     if not PlayerGui then return end
 
@@ -2166,7 +2291,7 @@ local function BuildUI()
     local pageCombat = MakeTab("Combate")
     local pageCam    = MakeTab("Câmera")
     local pageDashT  = MakeTab("Dash")
-    local pageBF     = MakeTab("B.Flash")
+    local pageBF     = MakeTab("Combos")
     local pageDodge  = MakeTab("Dodge")
     local pageExtra  = MakeTab("Extra")
 
@@ -2189,11 +2314,14 @@ local function BuildUI()
         CONFIG.ShowDashButtonsDefault and "Side Dash: ON" or "Side Dash: OFF",
         CONFIG.ShowDashButtonsDefault and ON or OFF)
 
-    -- ── Aba Black Flash ──
-    local btnAutoBF = MakeHubButton(pageBF,
-        State.AutoBF and "Auto Black Flash: ON" or "Auto Black Flash: OFF",
-        State.AutoBF and ON or OFF)
+    -- ── Aba Combos (Black Flash + Perfect Swap) ──
+    local btnAutoBF = MakeHubButton(pageBF, AutoBFLabel(), State.AutoBF and ON or OFF)
     local btnBF = MakeHubButton(pageBF, "Mostrar botão B.Flash", CONFIG.ThemePanelLight)
+    local btnSwap = MakeHubButton(pageBF,
+        State.PerfectSwap and "Perfect Swap: ON" or "Perfect Swap: OFF",
+        State.PerfectSwap and ON or OFF)
+    local btnSwapDelay = MakeHubButton(pageBF, SwapDelayLabel(), CONFIG.ThemePanelLight)
+    local btnSwapShow = MakeHubButton(pageBF, "Mostrar botão Swap", CONFIG.ThemePanelLight)
 
     -- ── Aba Dodge ──
     local dodgeLabels = { auto = "Auto", haruta = "Haruta", charles = "Charles" }
@@ -2359,6 +2487,14 @@ local function BuildUI()
         State.SavedDashRightPos = b.Position
     end)
 
+    -- ═══════════ PERFECT SWAP BUTTON (flutuante) ═══════════
+    local swapBtn = MakeDashButton("SWAP", State.SavedSwapPos or CONFIG.DefaultSwapPos)
+    swapBtn.Name = "SwapButton"
+    swapBtn.Visible = false
+    WireTapDrag(swapBtn, PerfectSwap, function(b)
+        State.SavedSwapPos = b.Position
+    end)
+
     -- ═══════════ LOCK-ON BUTTON (original) ═══════════
     local btnFrame = Instance.new("Frame")
     btnFrame.Name = "DragContainer"
@@ -2511,8 +2647,31 @@ local function BuildUI()
     -- Black Flash
     btnAutoBF.MouseButton1Click:Connect(function()
         State.AutoBF = not State.AutoBF
-        btnAutoBF.Text = State.AutoBF and "Auto Black Flash: ON" or "Auto Black Flash: OFF"
+        btnAutoBF.Text = AutoBFLabel()
         btnAutoBF.BackgroundColor3 = State.AutoBF and ON or OFF
+    end)
+
+    -- Perfect Swap
+    btnSwap.MouseButton1Click:Connect(function()
+        State.PerfectSwap = not State.PerfectSwap
+        btnSwap.Text = State.PerfectSwap and "Perfect Swap: ON" or "Perfect Swap: OFF"
+        btnSwap.BackgroundColor3 = State.PerfectSwap and ON or OFF
+        if State.PerfectSwap and not State.HasHook then
+            btnSwap.Text = "Sem hook: use H/SWAP"
+            warn("[Swap] executor sem hookmetamethod: use a tecla H ou o botão SWAP")
+        end
+    end)
+
+    btnSwapDelay.MouseButton1Click:Connect(function()
+        local options = CONFIG.SwapDelayOptions
+        local i = table.find(options, CONFIG.SwapDelay) or 0
+        CONFIG.SwapDelay = options[(i % #options) + 1]
+        btnSwapDelay.Text = SwapDelayLabel()
+    end)
+
+    btnSwapShow.MouseButton1Click:Connect(function()
+        swapBtn.Visible = not swapBtn.Visible
+        btnSwapShow.Text = swapBtn.Visible and "Esconder botão Swap" or "Mostrar botão Swap"
     end)
 
     btnBF.MouseButton1Click:Connect(function()
@@ -2556,6 +2715,8 @@ local function BuildUI()
         State.SavedHubPos = nil
         State.SavedDashLeftPos = nil
         State.SavedDashRightPos = nil
+        State.SavedSwapPos = nil
+        swapBtn.Position = CONFIG.DefaultSwapPos
         btnFrame.Position = CONFIG.DefaultButtonPos
         MiniBlackFlashBtn.Position = CONFIG.DefaultBFPos
         menuToggle.Position = CONFIG.DefaultMenuTogglePos
@@ -2598,6 +2759,7 @@ local function BuildUI()
         MenuToggle = menuToggle,
         DashLeft = dashLeftBtn,
         DashRight = dashRightBtn,
+        SwapButton = swapBtn,
     }
 end
 
@@ -2609,6 +2771,7 @@ local function ReclampAllUI()
     if UI.MenuToggle then ClampToViewport(UI.MenuToggle) end
     if UI.DashLeft and UI.DashLeft.Visible then ClampToViewport(UI.DashLeft) end
     if UI.DashRight and UI.DashRight.Visible then ClampToViewport(UI.DashRight) end
+    if UI.SwapButton and UI.SwapButton.Visible then ClampToViewport(UI.SwapButton) end
 end
 
 -- ══════════════════════════════════════════════════════
@@ -2703,6 +2866,9 @@ UserInputService.InputBegan:Connect(function(input, processed)
 
     elseif key == CONFIG.BFAutoKey then
         AutoBlackFlash()
+
+    elseif key == CONFIG.SwapKey then
+        PerfectSwap()
     end
 end)
 
@@ -2743,10 +2909,16 @@ local function Init()
     -- Auto Dodge: liga os listeners de animação dos inimigos
     SetupAutoDodge()
 
-    -- Auto Black Flash em loop (só age quando State.AutoBF; cooldown/guard internos)
-    Conn("AutoBFLoop", RunService.Heartbeat:Connect(function()
-        if State.AutoBF then AutoBlackFlash() end
-    end))
+    -- Auto Black Flash (só age quando State.AutoBF e com alvo lockado)
+    Conn("AutoBFLoop", RunService.Heartbeat:Connect(AutoBlackFlashTick))
+
+    -- Perfect Swap: espera o remote do Todo existir (o hook compara com ele)
+    task.spawn(function()
+        while not State.SwapRemote do
+            State.SwapRemote = ResolveRemote({ CONFIG.SwapRemotePath })
+            if not State.SwapRemote then task.wait(1) end
+        end
+    end)
 
     -- Main render loop
     RunService.RenderStepped:Connect(UpdateCamera)
@@ -2755,7 +2927,8 @@ local function Init()
     print("  LOCK-ON SYSTEM v6.2 — COMBAT FIXES")
     print("  ✦ Menu em abas (preto/cinza) — abre/fecha no ☰")
     print("  ✦ Side Dash (Z/C) — contorna pras costas do alvo")
-    print("  ✦ Auto Black Flash (V/botão) — dash pras costas + combo do 3")
+    print("  ✦ Auto Black Flash (V/botão) — teleporte pras costas + combo do 3")
+    print("  ✦ Perfect Swap Todo (H/botão/auto) — especial + M1")
     print("  ✦ Auto Dodge (Haruta=M1 / Charles=block F) — aba Dodge")
     print("  ✦ 2v1: seta aponta o segundo atacante")
     print("══════════════════════════════════════════════════")
