@@ -149,11 +149,14 @@ local CONFIG = {
 
     -- ▸ Auto Black Flash (teleporte pras costas + combo do "3")
     BFKey                = Enum.KeyCode.Three, -- tecla do black flash no jogo
-    BFPressLead          = 0.05,  -- espera após o teleporte (posição replicar pro server)
     BFGap                = 0.28,  -- tempo entre o INÍCIO do 1º toque e o do 2º
     BFBehindDistance     = 3.5,   -- studs atrás do alvo no teleporte
+    BFStickAfter         = 0.35,  -- segue grudado depois do 2º toque (até o golpe conectar)
+    BFPredict            = 0.1,   -- segundos de antecipação do movimento do alvo
+    BFPredictMax         = 4,     -- teto da antecipação (studs)
+    BFCamTurnRate        = 3,     -- velocidade da câmera virando pras costas dele
     BFCooldown           = 0.6,   -- cooldown entre chains manuais
-    BFAutoInterval       = 3.0,   -- intervalo mínimo entre chains no modo Auto
+    BFAutoInterval       = 1.5,   -- intervalo entre chains no Auto (ideal: cooldown do golpe 3)
     BFRange              = 60,    -- alcance pra pegar alvo sem lock / disparar no Auto
     BFAutoKey            = Enum.KeyCode.V, -- tecla pra disparar o chain manualmente
 
@@ -162,8 +165,8 @@ local CONFIG = {
     -- M1 do Todo, capturado no Cobalt (chamado pelo KnitRunClient): FireServer(false, nil)
     PunchRemotePath      = { "Knit", "Knit", "Services", "TodoService", "RE", "Activated" },
     PunchArgs            = table.pack(false, nil),
-    SwapDelay            = 0.22,  -- entre o especial e o M1
-    SwapDelayOptions     = { 0.20, 0.22, 0.25 }, -- valores que o botão do menu alterna
+    SwapDelay            = 0.28,  -- entre o especial e o M1 (cedo demais vira fake swap)
+    SwapDelayOptions     = { 0.25, 0.26, 0.27, 0.28, 0.29, 0.30, 0.31, 0.32 }, -- botão do menu
     SwapCooldown         = 0.5,   -- evita disparo duplo
     SwapKey              = Enum.KeyCode.H,
     DefaultSwapPos       = UDim2.new(1, -215, 0.78, 0),
@@ -300,6 +303,9 @@ local State = {
     BFActive             = false,
     BFLastTime           = 0,
     AutoBF               = false,
+    GlueTarget           = nil,   -- alvo em que o personagem está grudado
+    GlueUntil            = 0,
+    GlueViewDir          = nil,   -- direção da câmera enquanto grudado (nil = solto)
 
     -- Perfect swap (Todo)
     PerfectSwap          = false,   -- M1 automático quando VOCÊ usa o especial
@@ -590,6 +596,9 @@ end
 -- ══════════════════════════════════════════════════════
 -- WALL CHECK (com intervalo real)
 -- ══════════════════════════════════════════════════════
+-- Declaradas antes do wall-check, que já chama Unlock() (sem isso a câmera congela)
+local LockOn, Unlock, CycleTarget
+
 local function UpdateWallCheck(dt)
     if not State.IsLocked or not State.Root or not State.CachedTargetRoot then return end
 
@@ -725,7 +734,7 @@ local function DisableAutoFace()
 end
 
 local function UpdateCharacterFacing(dt)
-    if not CONFIG.AutoFaceTarget then return end
+    if not CONFIG.AutoFaceTarget or State.GlueViewDir then return end
     if not State.IsLocked or State.LockMode == "soft" then return end
     if not State.Root or not State.CachedTargetRoot then return end
     if not State.Hum or State.Hum.Health <= 0 then return end
@@ -977,7 +986,6 @@ end
 -- ══════════════════════════════════════════════════════
 -- FORWARD DECLARATIONS
 -- ══════════════════════════════════════════════════════
-local LockOn, Unlock, CycleTarget
 
 -- ══════════════════════════════════════════════════════
 -- TARGET INDICATOR (Billboard sobre a cabeça do target)
@@ -1491,20 +1499,29 @@ local function SnapLockCamera(lookDir)
     Camera.CFrame = CFrame.lookAt(camPos + right * CONFIG.CameraShoulderOffset.X, focus)
 end
 
--- Teleporte instantâneo pras costas do alvo, já virado pra ele
+-- Cola o personagem nas costas do alvo (teleporte), já virado pra ele
 local function TeleportBehind(targetRoot)
     local root = State.Root
     if not root or not targetRoot or not targetRoot.Parent then return false end
 
-    local targetPos = targetRoot.Position
+    -- Antecipa o alvo correndo (a posição que você vê chega atrasada pelo ping)
+    local velocity = targetRoot.AssemblyLinearVelocity
+    local lead = Vector3.new(velocity.X, 0, velocity.Z) * CONFIG.BFPredict
+    if lead.Magnitude > CONFIG.BFPredictMax then lead = lead.Unit * CONFIG.BFPredictMax end
+    local targetPos = targetRoot.Position + lead
+
     local forward = FlatUnit(targetRoot.CFrame.LookVector) or FlatUnit(targetPos - root.Position)
     if not forward then return false end
+
+    -- Guarda pra onde a câmera olhava antes de grudar (ver UpdateCamera)
+    if not State.GlueViewDir then State.GlueViewDir = FlatUnit(Camera.CFrame.LookVector) end
 
     -- Parede nas costas do alvo: encurta pra não entrar nela
     local offset = -forward * CONFIG.BFBehindDistance
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = GetAllCharactersCached()
+    params.RespectCanCollide = true -- efeitos de golpe não contam como parede
     local hit = workspace:Raycast(targetPos, offset, params)
     if hit then
         offset = -forward * math.max((hit.Position - targetPos).Magnitude - 1.5, 1)
@@ -1514,7 +1531,6 @@ local function TeleportBehind(targetRoot)
     root.CFrame = CFrame.lookAt(goal, goal + forward)
     root.AssemblyLinearVelocity = Vector3.zero
     State.SmoothedFaceDir = forward
-    SnapLockCamera(forward)
     return true
 end
 
@@ -1535,7 +1551,7 @@ local function GetBFTarget()
     return best
 end
 
--- Chain completa: teleporta pras costas → 3 → BFGap → cola nas costas de novo → 3.
+-- Chain completa: gruda nas costas e aperta 3 no mesmo instante → BFGap → 3.
 -- Guard State.BFActive + cooldown impedem reentrância.
 local function AutoBlackFlash()
     if State.BFActive or State.SwapBusy or not CONFIG.SystemEnabled then return end
@@ -1547,27 +1563,41 @@ local function AutoBlackFlash()
 
     State.BFActive = true
     State.BFLastTime = tick()
+    State.GlueTarget = targetRoot
+    State.GlueUntil = tick() + CONFIG.BFGap + CONFIG.BFStickAfter
 
-    task.delay(CONFIG.BFPressLead, function()
-        HoldKey(CONFIG.BFKey, 0.03)
-        task.delay(CONFIG.BFGap, function()
-            if CONFIG.SystemEnabled and State.Hum and State.Hum.Health > 0 then
-                TeleportBehind(targetRoot)
-                HoldKey(CONFIG.BFKey, 0.03)
-            end
-            State.BFActive = false
-        end)
+    HoldKey(CONFIG.BFKey, 0.03)
+    task.delay(CONFIG.BFGap, function()
+        if CONFIG.SystemEnabled and State.Hum and State.Hum.Health > 0 then
+            HoldKey(CONFIG.BFKey, 0.03)
+        end
+        State.BFActive = false
     end)
 end
 
--- Modo Auto: só no alvo lockado e dentro do alcance, sem metralhar a chain
-local function AutoBlackFlashTick()
-    if not State.AutoBF or not State.IsLocked then return end
-    if tick() - State.BFLastTime < CONFIG.BFAutoInterval then return end
-    local root, targetRoot = State.Root, State.CachedTargetRoot
-    if not root or not targetRoot then return end
-    if (root.Position - targetRoot.Position).Magnitude > CONFIG.BFRange then return end
-    AutoBlackFlash()
+-- Todo Heartbeat: mantém você nas costas do alvo e, no Auto, repete a chain
+local function BlackFlashStep()
+    local root, hum = State.Root, State.Hum
+    local target, auto = nil, false
+
+    if CONFIG.SystemEnabled and not State.SwapBusy and root and hum and hum.Health > 0 then
+        local locked = State.IsLocked and State.CachedTargetRoot
+        if State.AutoBF and locked and State.CachedTargetHum and State.CachedTargetHum.Health > 0
+            and (root.Position - locked.Position).Magnitude <= CONFIG.BFRange then
+            target, auto = locked, true
+        elseif tick() < State.GlueUntil then
+            target = State.GlueTarget
+        end
+    end
+
+    if not target or not TeleportBehind(target) then
+        State.GlueViewDir = nil -- solto: câmera volta ao normal
+        return
+    end
+
+    if auto and tick() - State.BFLastTime >= CONFIG.BFAutoInterval then
+        AutoBlackFlash()
+    end
 end
 
 -- ══════════════════════════════════════════════════════
@@ -2053,6 +2083,18 @@ local function UpdateCamera(dt)
     local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
     if flatDir.Magnitude < 0.5 then return end
     flatDir = flatDir.Unit
+
+    -- Grudado nas costas: ancora no ALVO e vira devagar, senão a tela gira com ele
+    if State.GlueViewDir then
+        local look = State.CachedTargetRoot.CFrame.LookVector
+        local forward = Vector3.new(look.X, 0, look.Z)
+        if forward.Magnitude > 0.1 then
+            local turned = State.GlueViewDir:Lerp(forward.Unit, ExpDecay(CONFIG.BFCamTurnRate, dt))
+            if turned.Magnitude > 0.1 then State.GlueViewDir = turned.Unit end
+        end
+        playerPos = State.CachedTargetRoot.Position
+        flatDir = State.GlueViewDir
+    end
 
     -- Aplica offset orbital
     if math.abs(State.OrbitalOffset) > 0.001 then
@@ -2918,8 +2960,8 @@ local function Init()
     -- Auto Dodge: liga os listeners de animação dos inimigos
     SetupAutoDodge()
 
-    -- Auto Black Flash (só age quando State.AutoBF e com alvo lockado)
-    Conn("AutoBFLoop", RunService.Heartbeat:Connect(AutoBlackFlashTick))
+    -- Black Flash: grude nas costas + modo Auto (com alvo lockado)
+    Conn("AutoBFLoop", RunService.Heartbeat:Connect(BlackFlashStep))
 
     -- Perfect Swap: espera o remote do Todo existir (o hook compara com ele)
     task.spawn(function()
