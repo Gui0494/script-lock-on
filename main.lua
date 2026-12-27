@@ -183,7 +183,9 @@ local CONFIG = {
     -- ▸ Auto Dodge
     AutoDodge            = false,
     BlockKey             = Enum.KeyCode.F,
-    BlockHoldTime        = 0.25,  -- janela de perfect block relatada (não confirmada)
+    BlockHoldTime        = 0.4,   -- segura o bloqueio após o último golpe detectado
+    BlockRenew           = true,  -- solta e aperta a cada golpe (renova a janela do desvio)
+    RecordSeconds        = 6,     -- tempo pra você usar a ação depois de tocar em "Gravar"
     AttackAnimIds        = {},    -- ids extras de ataque: [123456789] = 0.22 (segundos até o hit)
     -- IDs de M1 por personagem. Fonte: jjsskillbuilder.com/animation-ids (site de fã), lida em
     -- 2026-12-27. Build do jogo: desconhecida. Confira no F9 com o Debug ligado.
@@ -219,14 +221,12 @@ local CONFIG = {
     FinisherNames        = { "M1_4", "M1_5", "Crushing" },
     M1Windup             = 0.22,
     M1FinisherWindup     = 0.32,
-    ReactionLead         = 0.15,  -- reage isso ANTES do impacto (ajustável no menu)
-    ReactionLeadOptions  = { 0.04, 0.08, 0.12, 0.15, 0.18, 0.22 },
+    ReactionDelay        = 0,     -- espera após ver o golpe (0 = na hora)
+    ReactionDelayOptions = { 0, 0.03, 0.06, 0.09, 0.12, 0.15 },
     DodgeRange           = 13,
-    DodgeCooldown        = 0.25,
     DodgeDebug           = false, -- imprime no F9 animações, ids, reações e dano
     LearnAttacks         = true,  -- aprende ids de ataque pelo dano que você leva
     LearnHits            = 2,     -- quantos hits do mesmo id até considerar ataque
-    CaptureWindow        = 0.9,
 
     -- ▸ Tema do menu (preto/cinza)
     ThemeBg              = Color3.fromRGB(18, 18, 22),
@@ -336,10 +336,17 @@ local State = {
     -- Auto dodge
     DodgeChar            = "auto",   -- "auto" | "haruta" | "charles"
     DetectedChar         = nil,      -- descoberto pelo nome do seu M1
-    DodgeActions         = { haruta = "m1", charles = "block" }, -- "m1" | "block" | "special"
+    DodgeActions         = { haruta = "block", charles = "block" }, -- "block" | "m1" | "special"
     DodgeLastTime        = 0,
-    DodgePending         = false,
-    M1Action             = nil,      -- remote "Activated" visto logo após seu clique
+    DodgeFaceUntil       = 0,        -- enquanto isso o lock não gira você
+    -- Celular: tecla/mouse simulado esconde os botões, então dispara o remote gravado
+    MobileMode           = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled,
+    Macros               = {},       -- "block" | "m1" | "skill" → chamadas gravadas
+    Recording            = nil,
+    Replaying            = false,
+    FiredLast            = {},       -- remote → horários recentes (pra ignorar ruído)
+    FiredPrev            = {},
+    FiredOlder           = {},
     SpecialRemote        = nil,      -- "RightActivated" do seu personagem
     SpecialArgs          = nil,
     AnimNames            = {},       -- id da animação → nome
@@ -728,7 +735,7 @@ local function ApplyAimFriction(dt)
         local _, root = GetParts(bestPlayer)
         if root then
             local frictionAlpha = (1 - bestDist / CONFIG.AimFrictionRadius) * CONFIG.AimFrictionStrength
-            if mousemoverel then
+            if mousemoverel and not State.MobileMode then
                 local screenPos, onScreen = Camera:WorldToScreenPoint(root.Position)
                 if onScreen then
                     local center = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y/2)
@@ -761,7 +768,7 @@ local function DisableAutoFace()
 end
 
 local function UpdateCharacterFacing(dt)
-    if not CONFIG.AutoFaceTarget or State.GlueViewDir then return end
+    if not CONFIG.AutoFaceTarget or State.GlueViewDir or tick() < State.DodgeFaceUntil then return end
     if not State.IsLocked or State.LockMode == "soft" then return end
     if not State.Root or not State.CachedTargetRoot then return end
     if not State.Hum or State.Hum.Health <= 0 then return end
@@ -910,6 +917,7 @@ local function MakeDraggable(frame)
 end
 
 local function SimulateClick()
+    if State.MobileMode then return end
     if mouse1click then
         mouse1click()
     elseif VirtualInput then
@@ -1491,10 +1499,141 @@ local function SideDash(side) -- side: -1 esquerda, +1 direita
 end
 
 -- ══════════════════════════════════════════════════════
+-- AÇÕES GRAVADAS (dispara o remote do seu toque, sem simular tecla)
+-- ══════════════════════════════════════════════════════
+-- Descreve args de forma legível (só primitivos; o resto vira o tipo)
+local function DescribeArgs(args)
+    if not args or args.n == 0 then return "()" end
+    local parts = {}
+    for i = 1, args.n do
+        local v = args[i]
+        local t = typeof(v)
+        if t == "string" then parts[#parts+1] = string.format("%q", v)
+        elseif t == "number" or t == "boolean" or t == "nil" then parts[#parts+1] = tostring(v)
+        else parts[#parts+1] = "<" .. t .. ">" end
+    end
+    return "(" .. table.concat(parts, ", ") .. ")"
+end
+
+local function Fire(call)
+    State.Replaying = true -- o hook ignora as chamadas do próprio script
+    task.spawn(function()
+        local ok, err = pcall(function()
+            if call.method == "InvokeServer" then
+                call.remote:InvokeServer(table.unpack(call.args, 1, call.args.n))
+            else
+                call.remote:FireServer(table.unpack(call.args, 1, call.args.n))
+            end
+        end)
+        if not ok then warn("[Lock-On] remote falhou: " .. tostring(err)) end
+    end)
+    State.Replaying = false
+end
+
+-- Repete o que um toque seu disparou, com os mesmos intervalos
+local function PlayCalls(calls)
+    for _, call in ipairs(calls) do
+        if call.at <= 0.02 then Fire(call) else task.delay(call.at, function() Fire(call) end) end
+    end
+end
+
+-- No bloqueio gravado: o que saiu nos primeiros 0.3s é apertar, o resto é soltar
+local function BlockCalls(release)
+    local calls = {}
+    for _, call in ipairs(State.Macros.block or {}) do
+        if (call.at >= 0.3) == release then calls[#calls+1] = call end
+    end
+    return calls
+end
+
+local function CanTap(kind)
+    return State.Macros[kind] ~= nil or not State.MobileMode
+end
+
+local warned = {}
+local function WarnOnce(key, message)
+    if warned[key] then return end
+    warned[key] = true
+    warn(message)
+end
+
+local function TapM1()
+    if State.Macros.m1 then PlayCalls(State.Macros.m1) else SimulateClick() end
+end
+
+local function SetBlock(down)
+    if State.Macros.block then
+        for _, call in ipairs(BlockCalls(not down)) do Fire(call) end
+    elseif not State.MobileMode and VirtualInput then
+        pcall(function() VirtualInput:SendKeyEvent(down, CONFIG.BlockKey, false, game) end)
+    end
+end
+
+-- Bloqueia por `duration`; golpe novo estende (e, com BlockRenew, aperta de novo)
+local blocking, blockToken = false, 0
+local function BlockFor(duration)
+    if blocking and CONFIG.BlockRenew then
+        blocking = false
+        SetBlock(false)
+    end
+    if not blocking then
+        blocking = true
+        SetBlock(true)
+    end
+    blockToken = blockToken + 1
+    local token = blockToken
+    task.delay(duration, function()
+        if token == blockToken and blocking then
+            blocking = false
+            SetBlock(false)
+        end
+    end)
+end
+
+-- Grava os remotes disparados nos próximos RecordSeconds. onDone(quantidade)
+local function StartRecording(kind, onDone)
+    if State.Recording then return false end
+    if not State.HasHook then
+        warn("[Gravar] executor sem hookmetamethod: não dá pra gravar")
+        return false
+    end
+
+    -- Remote que já disparou 3+ vezes nos últimos 3s é ruído do jogo
+    local start, noisy = tick(), {}
+    for remote, older in pairs(State.FiredOlder) do
+        if start - older < 3 then noisy[remote] = true end
+    end
+    State.Recording = {}
+
+    task.delay(CONFIG.RecordSeconds, function()
+        local calls = State.Recording
+        State.Recording = nil
+        local count, macro = {}, {}
+        for _, call in ipairs(calls) do count[call.remote] = (count[call.remote] or 0) + 1 end
+        for _, call in ipairs(calls) do
+            if not noisy[call.remote] and count[call.remote] <= 4 then
+                call.at = macro[1] and (call.time - macro[1].time) or 0
+                macro[#macro+1] = call
+            end
+        end
+        if #macro > 0 then State.Macros[kind] = macro end
+        for _, call in ipairs(macro) do
+            local name = "?"
+            pcall(function() name = call.remote:GetFullName() end)
+            print(string.format("[Gravado] %s +%.2fs %s:%s%s",
+                kind, call.at, name, call.method, DescribeArgs(call.args)))
+        end
+        onDone(#macro)
+    end)
+    return true
+end
+
+-- ══════════════════════════════════════════════════════
 -- AUTO BLACK FLASH (teleporte pras costas + combo do "3")
 -- ══════════════════════════════════════════════════════
 -- Segura uma tecla por `dur` segundos, sob pcall (não mexe em câmera/mouse)
 local function HoldKey(keyCode, dur)
+    if State.MobileMode then return end
     task.spawn(function()
         pcall(function()
             if VirtualInput then
@@ -1581,9 +1720,13 @@ end
 -- Chain completa: gruda nas costas e aperta 3 no mesmo instante → BFGap → 3.
 -- Guard State.BFActive + cooldown impedem reentrância.
 local function AutoBlackFlash()
-    if State.BFActive or State.SwapBusy or not CONFIG.SystemEnabled then return end
+    if State.BFActive or State.SwapBusy or State.Recording or not CONFIG.SystemEnabled then return end
     if not State.Root or not State.Hum or State.Hum.Health <= 0 then return end
     if tick() - State.BFLastTime < CONFIG.BFCooldown then return end
+    if not CanTap("skill") then
+        WarnOnce("skill", '[Black Flash] modo celular: toque em "Gravar golpe 3" na aba Combos')
+        return
+    end
 
     local targetRoot = GetBFTarget()
     if not targetRoot or not TeleportBehind(targetRoot) then return end
@@ -1593,10 +1736,13 @@ local function AutoBlackFlash()
     State.GlueTarget = targetRoot
     State.GlueUntil = tick() + CONFIG.BFGap + CONFIG.BFStickAfter
 
-    HoldKey(CONFIG.BFKey, 0.03)
+    local function Press()
+        if State.Macros.skill then PlayCalls(State.Macros.skill) else HoldKey(CONFIG.BFKey, 0.03) end
+    end
+    Press()
     task.delay(CONFIG.BFGap, function()
         if CONFIG.SystemEnabled and State.Hum and State.Hum.Health > 0 then
-            HoldKey(CONFIG.BFKey, 0.03)
+            Press()
         end
         State.BFActive = false
     end)
@@ -1609,7 +1755,7 @@ local function BlackFlashStep()
 
     if CONFIG.SystemEnabled and not State.SwapBusy and root and hum and hum.Health > 0 then
         local locked = State.IsLocked and State.CachedTargetRoot
-        if State.AutoBF and locked and State.CachedTargetHum and State.CachedTargetHum.Health > 0
+        if State.AutoBF and CanTap("skill") and locked and State.CachedTargetHum and State.CachedTargetHum.Health > 0
             and (root.Position - locked.Position).Magnitude <= CONFIG.BFRange then
             target, auto = locked, true
         elseif tick() < State.GlueUntil then
@@ -1765,22 +1911,7 @@ local function PerfectSwap()
     if not ok then warn("[Swap] falha no especial: " .. tostring(err)) end
 end
 
--- ── Captura automática do remote (aprende/espiona observando VOCÊ bloquear/socar) ──
--- Descreve args de forma legível pro debug (só primitivos; resto vira o tipo)
-local function DescribeArgs(args)
-    if not args or args.n == 0 then return "()" end
-    local parts = {}
-    for i = 1, args.n do
-        local v = args[i]
-        local t = typeof(v)
-        if t == "string" then parts[#parts+1] = string.format("%q", v)
-        elseif t == "number" or t == "boolean" then parts[#parts+1] = tostring(v)
-        else parts[#parts+1] = "<" .. t .. ">" end
-    end
-    return "(" .. table.concat(parts, ", ") .. ")"
-end
-
-local ArmCapture, ArmExpiry = nil, 0
+-- ── Hook dos remotes: especial do swap e gravação de ações ──
 local captureInstalled = false
 
 local function InstallRemoteCapture()
@@ -1795,7 +1926,14 @@ local function InstallRemoteCapture()
         old = hookmetamethod(game, "__namecall", function(self, ...)
             -- NENHUM namecall (obj:Metodo()) antes do old(): trocaria o método da chamada original
             local method = getnamecallmethod()
-            if method == "FireServer" or method == "InvokeServer" then
+            if (method == "FireServer" or method == "InvokeServer") and not State.Replaying then
+                local recording = State.Recording
+                if recording then
+                    recording[#recording+1] = { remote = self, method = method, args = table.pack(...), time = tick() }
+                else
+                    State.FiredOlder[self], State.FiredPrev[self], State.FiredLast[self] =
+                        State.FiredPrev[self], State.FiredLast[self], tick()
+                end
                 if method == "FireServer" then
                     -- Perfect Swap: você usou o especial → guarda os args e agenda o M1
                     if self == State.SwapRemote and not State.SwapBusy then
@@ -1810,21 +1948,6 @@ local function InstallRemoteCapture()
                         end
                     end
                 end
-                if ArmCapture and tick() < ArmExpiry then
-                    local args = table.pack(...)
-                    -- M1: o "Activated" disparado logo após o clique
-                    if ArmCapture == "m1" and method == "FireServer" and self.Name == "Activated"
-                        and tick() < ArmExpiry - CONFIG.CaptureWindow + 0.2 then
-                        State.M1Action = { remote = self, args = args }
-                    end
-                    if CONFIG.DodgeDebug then
-                        local kind = ArmCapture
-                        task.defer(function()
-                            local nm = "?"; pcall(function() nm = self:GetFullName() end)
-                            print(string.format("[Spy] %s: %s:%s%s", kind, nm, method, DescribeArgs(args)))
-                        end)
-                    end
-                end
             end
             return old(self, ...)
         end)
@@ -1832,33 +1955,28 @@ local function InstallRemoteCapture()
     end)
 end
 
--- Arma a captura conforme o input real do jogador (F = block, LMB = M1)
-local function ArmCaptureFromInput(input, gpe)
-    if gpe then return end
-    if input.KeyCode == CONFIG.BlockKey then
-        ArmCapture, ArmExpiry = "block", tick() + CONFIG.CaptureWindow
-    elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
-        ArmCapture, ArmExpiry = "m1", tick() + CONFIG.CaptureWindow
-    end
-end
-
 local function TriggerDodge(enemyRoot)
+    -- ignora só animações duplicadas do mesmo golpe
+    if State.Recording or tick() - State.DodgeLastTime < 0.08 then return end
     local action = DodgeAction()
-    AutoFaceAttacker(enemyRoot) -- block é frontal: encara o atacante primeiro
 
-    if action == "m1" then
-        local m1 = State.M1Action
-        local sent = m1 ~= nil and pcall(function()
-            m1.remote:FireServer(table.unpack(m1.args, 1, m1.args.n))
-        end)
-        if not sent then SimulateClick() end
-    elseif action == "special" and State.SpecialRemote then
-        pcall(function()
-            State.SpecialRemote:FireServer(table.unpack(State.SpecialArgs, 1, State.SpecialArgs.n))
-        end)
+    if action == "special" and State.SpecialRemote then
+        State.DodgeLastTime = tick()
+        AutoFaceAttacker(enemyRoot)
+        Fire({ remote = State.SpecialRemote, method = "FireServer", args = State.SpecialArgs })
+    elseif action == "m1" and CanTap("m1") then
+        State.DodgeLastTime = tick()
+        AutoFaceAttacker(enemyRoot)
+        TapM1()
+    elseif CanTap("block") then
+        action = "block"
+        State.DodgeLastTime = tick()
+        AutoFaceAttacker(enemyRoot) -- block é frontal: encara o atacante primeiro
+        State.DodgeFaceUntil = tick() + CONFIG.BlockHoldTime
+        BlockFor(CONFIG.BlockHoldTime)
     else
-        action = "block" -- a tecla F: o próprio jogo manda o remote certo
-        HoldKey(CONFIG.BlockKey, CONFIG.BlockHoldTime)
+        WarnOnce("block", '[Dodge] modo celular: toque em "Gravar bloqueio" na aba Dodge')
+        return
     end
     if CONFIG.DodgeDebug then print("[Dodge] reagi com " .. action) end
 end
@@ -1872,22 +1990,21 @@ local function NameHasAny(name, patterns)
     return false
 end
 
--- Chamado quando um inimigo perto inicia um ataque: agenda a reação antes do impacto
+-- Chamado quando um inimigo perto inicia um ataque: reage já (finalizador bate mais tarde)
 local function OnEnemyAttack(enemyRoot, windup)
-    if not CONFIG.AutoDodge or State.DodgePending or not State.Root then return end
-    if tick() - State.DodgeLastTime < CONFIG.DodgeCooldown then return end
+    if not CONFIG.AutoDodge or not State.Root then return end
 
     local toMe = State.Root.Position - enemyRoot.Position
     local dist = toMe.Magnitude
     -- inimigo tem que estar virado pra mim (senão o golpe não é em mim)
     if dist > 0.1 and enemyRoot.CFrame.LookVector:Dot(toMe.Unit) < 0.2 then return end
 
-    State.DodgePending = true
-    task.delay(math.max(windup - CONFIG.ReactionLead, 0), function()
-        State.DodgeLastTime = tick()
+    local delay = CONFIG.ReactionDelay + math.max(windup - CONFIG.M1Windup, 0)
+    if delay <= 0 then
         TriggerDodge(enemyRoot)
-        task.delay(CONFIG.DodgeCooldown, function() State.DodgePending = false end)
-    end)
+    else
+        task.delay(delay, function() TriggerDodge(enemyRoot) end)
+    end
 end
 
 local function AnimId(animation)
@@ -2023,7 +2140,7 @@ end
 
 -- Suas animações dizem com qual personagem você está
 local function BindOwnCharacter(char)
-    State.M1Action, State.SpecialRemote = nil, nil -- podem ser de outro personagem
+    State.SpecialRemote = nil -- pode ser de outro personagem
     WithAnimator(char, function(animator)
         animator.AnimationPlayed:Connect(function(track)
             local anim = track.Animation
@@ -2052,7 +2169,6 @@ end
 
 local function SetupAutoDodge()
     InstallRemoteCapture()
-    UserInputService.InputBegan:Connect(ArmCaptureFromInput)
     task.spawn(BuildAnimIndex)
     LoadMeleeIds() -- depois do índice: o nome do jogo tem prioridade
 
@@ -2323,8 +2439,16 @@ local function DodgeActionLabel()
     return label .. names[State.DodgeActions[who]]
 end
 
-local function LeadLabel()
-    return string.format("Reagir %.2fs antes", CONFIG.ReactionLead)
+local function DelayLabel()
+    return string.format("Atraso da reação: %.2fs", CONFIG.ReactionDelay)
+end
+
+local function RenewLabel()
+    return CONFIG.BlockRenew and "Combo: renovar bloqueio" or "Combo: segurar bloqueio"
+end
+
+local function MobileLabel()
+    return State.MobileMode and "Modo celular: ON" or "Modo celular: OFF"
 end
 
 local function BuildUI()
@@ -2510,6 +2634,7 @@ local function BuildUI()
     local btnSwap = MakeHubButton(pageBF,
         State.PerfectSwap and "Perfect Swap: ON" or "Perfect Swap: OFF",
         State.PerfectSwap and ON or OFF)
+    local btnRecSkill = MakeHubButton(pageBF, "Gravar golpe 3", CONFIG.ThemePanelLight)
     local btnSwapMode = MakeHubButton(pageBF, SwapModeLabel(), CONFIG.ThemePanelLight)
 
     -- Linha [-] valor [+]
@@ -2541,7 +2666,10 @@ local function BuildUI()
     local dodgeLabels = { auto = "Auto", haruta = "Haruta", charles = "Charles" }
     local btnDodgeChar = MakeHubButton(pageDodge, "Char: " .. dodgeLabels[State.DodgeChar], CONFIG.ThemePanelLight)
     local btnDodgeAction = MakeHubButton(pageDodge, DodgeActionLabel(), CONFIG.ThemePanelLight)
-    local btnDodgeLead = MakeHubButton(pageDodge, LeadLabel(), CONFIG.ThemePanelLight)
+    local btnDodgeDelay = MakeHubButton(pageDodge, DelayLabel(), CONFIG.ThemePanelLight)
+    local btnRenew = MakeHubButton(pageDodge, RenewLabel(), CONFIG.ThemePanelLight)
+    local btnRecBlock = MakeHubButton(pageDodge, "Gravar bloqueio", CONFIG.ThemePanelLight)
+    local btnRecM1 = MakeHubButton(pageDodge, "Gravar M1", CONFIG.ThemePanelLight)
     local btnAutoDodge = MakeHubButton(pageDodge,
         CONFIG.AutoDodge and "Auto Dodge: ON" or "Auto Dodge: OFF",
         CONFIG.AutoDodge and ON or OFF)
@@ -2552,6 +2680,7 @@ local function BuildUI()
     -- ── Aba Extra ──
     local btnMoveset = MakeHubButton(pageExtra, "Moveset Troll", CONFIG.ThemePanelLight)
     local btnReset = MakeHubButton(pageExtra, "Resetar Posições", CONFIG.ThemePanelLight)
+    local btnMobile = MakeHubButton(pageExtra, MobileLabel(), CONFIG.ThemePanelLight)
 
     SelectTab("Combate")
 
@@ -2912,12 +3041,48 @@ local function BuildUI()
         btnDodgeAction.Text = who and DodgeActionLabel() or "Escolha o Char antes"
     end)
 
-    btnDodgeLead.MouseButton1Click:Connect(function()
-        local options = CONFIG.ReactionLeadOptions
-        local i = table.find(options, CONFIG.ReactionLead) or 0
-        CONFIG.ReactionLead = options[(i % #options) + 1]
-        btnDodgeLead.Text = LeadLabel()
+    btnDodgeDelay.MouseButton1Click:Connect(function()
+        local options = CONFIG.ReactionDelayOptions
+        local i = table.find(options, CONFIG.ReactionDelay) or 0
+        CONFIG.ReactionDelay = options[(i % #options) + 1]
+        btnDodgeDelay.Text = DelayLabel()
     end)
+
+    btnRenew.MouseButton1Click:Connect(function()
+        CONFIG.BlockRenew = not CONFIG.BlockRenew
+        btnRenew.Text = RenewLabel()
+    end)
+
+    btnMobile.MouseButton1Click:Connect(function()
+        State.MobileMode = not State.MobileMode
+        btnMobile.Text = MobileLabel()
+    end)
+
+    -- Gravação: o ☰ mostra REC enquanto grava (o menu pode ser fechado)
+    local function WireRecorder(button, kind, title, howTo)
+        button.MouseButton1Click:Connect(function()
+            local started = StartRecording(kind, function(count)
+                menuToggle.Text = "☰"
+                if count == 0 then
+                    button.Text = "Nada gravado, tente de novo"
+                elseif kind == "block" and #BlockCalls(true) == 0 then
+                    State.Macros.block = nil
+                    button.Text = "Segure 1s e solte, grave de novo"
+                else
+                    button.Text = title .. ": gravado (" .. count .. ")"
+                end
+            end)
+            if started then
+                button.Text = howTo
+                menuToggle.Text = "REC"
+            else
+                button.Text = "Não deu pra gravar (F9)"
+            end
+        end)
+    end
+    WireRecorder(btnRecBlock, "block", "Bloqueio", "Segure o bloqueio 1s e solte")
+    WireRecorder(btnRecM1, "m1", "M1", "Toque 1x no soco")
+    WireRecorder(btnRecSkill, "skill", "Golpe 3", "Toque 1x no golpe 3")
 
     btnAutoDodge.MouseButton1Click:Connect(function()
         CONFIG.AutoDodge = not CONFIG.AutoDodge
@@ -3160,7 +3325,8 @@ local function Init()
     print("  ✦ Side Dash (Z/C) — contorna pras costas do alvo")
     print("  ✦ Auto Black Flash (V/botão) — teleporte pras costas + combo do 3")
     print("  ✦ Perfect Swap Todo (H/botão/auto) — especial + M1")
-    print("  ✦ Auto Dodge (F / M1 / Especial) — aba Dodge")
+    print("  ✦ Auto Dodge (bloqueio / M1 / especial) — aba Dodge")
+    if State.MobileMode then print("  ✦ Modo celular: grave bloqueio e golpe 3 pelo menu") end
     print("  ✦ 2v1: seta aponta o segundo atacante")
     print("══════════════════════════════════════════════════")
 end
