@@ -185,6 +185,36 @@ local CONFIG = {
     BlockKey             = Enum.KeyCode.F,
     BlockHoldTime        = 0.25,  -- janela de perfect block relatada (não confirmada)
     AttackAnimIds        = {},    -- ids extras de ataque: [123456789] = 0.22 (segundos até o hit)
+    -- IDs de M1 por personagem. Fonte: jjsskillbuilder.com/animation-ids (site de fã), lida em
+    -- 2026-12-27. Build do jogo: desconhecida. Confira no F9 com o Debug ligado.
+    -- Cada linha: { golpes normais }, { finalizadores: 4º M1 / Up / Down }
+    MeleeAnimIds         = {
+        Gojo       = { { 127851700400958, 72548435296350, 84547415708554, 110978068388232 }, { 127851700400958, 134243365075812, 92966188946988 } },
+        Itadori    = { { 95295463826732, 105077924973072, 124862357369335 }, { 81630213087988 } },
+        Hakari     = { { 94588892125071, 97868312130612, 140588454098230, 99451940496871 }, { 138826758216894, 109299799610861 } },
+        Megumi     = { { 75337033003776, 138489871864252, 96185406489877 }, { 105287938257399 } },
+        Mahoraga   = { { 109718372214725, 121800365664070, 96513213736303 }, { 79037514387169, 119434039452526, 114797198964940 } },
+        Mahito     = { { 126277739156443, 99710481887795, 121322029260156, 98365018553171, 80150988150906, 86918383671100, 79568627671998, 105870773841535, 130659585624615 }, { 122655618588472, 98845475810982, 85887300265206, 114562626498918, 138626478088332 } },
+        Choso      = { { 96185406489877, 105077924973072, 119042572747325 }, { 105287938257399 } },
+        Todo       = { { 96327114254575, 107029561762376, 117831239064143 }, { 127851700400958 } },
+        Locust     = { { 85068785050521, 79086910454958, 108027796023968 }, { 99205259396653 } },
+        Hiromi     = { { 133936641185614, 122573730331631, 82400997593751, 139280948741186, 109340494549365, 98577624776161, 120951759618134 }, { 118634493886688, 117831239064143 } },
+        Yuki       = { { 106474043944206, 91990544700842, 107825127494342, 131909724908049, 72575786212990, 119248903710146 }, { 97504088532041, 123168328205349 } },
+        Yuta       = { { 133240987753043, 130806585141471, 131967150738931, 130135202362252, 109432265703187, 137919635923292, 135256592475167 }, { 84442064935420, 73456086297777, 111750364977569, 121403322067812 } },
+        Charles    = { { 125689391910002, 84080901810314, 139833047658617 }, { 79271374075726, 134243365075812 } },
+        Mechamaru  = { { 98783064085844, 85148168523745, 108686045412945, 80504019426174, 100835844904897, 101862938993177 }, { 79718433989469, 100919783371339, 134243365075812 } },
+        Naoya      = { { 101283990868172, 108708446862011, 77583711129628, 77284264481284, 108376755316792, 74580112757879 }, { 116910683335467, 101107501526373 } },
+        Nanami     = { { 84359513001979, 79436586236026, 102285403332509, 114913455544468, 84602523265622, 102085681670810 }, { 104137631480391, 78540777177847, 92966188946988, 115446267797335 } },
+        Goku       = { { 104087365067491, 97215638330770, 100474683542881 }, { 131279921755936 } },
+        Haruta     = { { 133447840605824, 113963875117859, 106282708121342, 122074769949629, 134917827147266 }, { 101681158700275, 119152716475706, 100040983719699 } },
+        MeiMei     = { { 114985590391235, 108449614447004, 122170399962557, 128267680345523 }, { 117638619792450, 136978371933277, 87792276744794 } },
+        Hanami     = { { 111083699259354, 88849926869776, 89537672683114, 138169151223960, 115781423162319, 106245594701442, 139925289573265 }, { 109598602517674, 128437228548370 } },
+        Ryu        = { { 83782195794718, 92698956945928 }, {  } },
+        Kurourushi = { { 105961366724096, 86519781516542, 123591522021548, 93880529089759, 131033861605339, 118433412162663 }, { 124726819047447, 110425977429691, 136466703751033 } },
+        Reggie     = { { 106892235857467, 93623649598782, 128057999506702 }, { 76372421343979 } },
+        Uro        = { { 107852433150124, 80809423999548, 135805825263494, 106224500692893 }, { 110958607174992 } },
+    },
+    ClapAnimIds          = { 131358603583212, 91074768993486, 116040503139675 }, -- Todo.Clap1..3 (só pro log do swap)
     AttackAnimNames      = { "M1" },
     FinisherNames        = { "M1_4", "M1_5", "Crushing" },
     M1Windup             = 0.22,
@@ -312,7 +342,10 @@ local State = {
     M1Action             = nil,      -- remote "Activated" visto logo após seu clique
     SpecialRemote        = nil,      -- "RightActivated" do seu personagem
     SpecialArgs          = nil,
-    AnimNames            = {},       -- id da animação → nome real
+    AnimNames            = {},       -- id da animação → nome
+    AttackIds            = {},       -- id de M1 → segundos até o hit
+    CharById             = {},       -- id → personagem (false = id usado por vários)
+    LastClap             = nil,      -- última palma do seu Todo
     LearnedAttacks       = {},       -- id → segundos até o hit (aprendido)
     AttackSamples        = {},
     RecentAnims          = {},       -- animações inimigas recentes (correlação com dano)
@@ -1696,7 +1729,10 @@ local function ScheduleSwapPunch()
         if not jumped and tick() - start < CONFIG.SwapDetectTimeout then return end
         conn:Disconnect()
         if jumped then
-            print(string.format("[Swap] troca em %.2fs (%.0f studs, %s)", tick() - start, dist, zone.name))
+            local clap = State.LastClap
+            local palm = (clap and clap.time >= start - 0.1)
+                and string.format(", Clap%d x%.2f", clap.n, clap.speed) or ""
+            print(string.format("[Swap] troca em %.2fs (%.0f studs, %s%s)", tick() - start, dist, zone.name, palm))
         else
             print("[Swap] não vi a troca (cancelada, ou o alvo estava colado em você)")
         end
@@ -1878,6 +1914,23 @@ local function BuildAnimIndex()
     print(string.format("[Dodge] %d animações com nome encontradas, %d de M1", total, m1))
 end
 
+local function LoadMeleeIds()
+    local owners = {}
+    for who, groups in pairs(CONFIG.MeleeAnimIds) do
+        for group, ids in ipairs(groups) do
+            local windup = group == 1 and CONFIG.M1Windup or CONFIG.M1FinisherWindup
+            for _, id in ipairs(ids) do
+                State.AttackIds[id] = math.min(State.AttackIds[id] or windup, windup)
+                if owners[id] == nil then owners[id] = who elseif owners[id] ~= who then owners[id] = false end
+                State.AnimNames[id] = State.AnimNames[id] or (who .. " M1")
+            end
+        end
+    end
+    for id, who in pairs(owners) do
+        State.CharById[id] = who and string.lower(who) or false
+    end
+end
+
 local function OnEnemyTrack(char, track)
     local root = char:FindFirstChild("HumanoidRootPart")
     if not root or not State.Root then return end
@@ -1887,7 +1940,7 @@ local function OnEnemyTrack(char, track)
     local id = AnimId(anim)
     local name = State.AnimNames[id] or (anim and anim.Name) or track.Name
 
-    local windup = CONFIG.AttackAnimIds[id] or State.LearnedAttacks[id]
+    local windup = CONFIG.AttackAnimIds[id] or State.LearnedAttacks[id] or State.AttackIds[id]
     if not windup and NameHasAny(name, CONFIG.AttackAnimNames) then
         windup = NameHasAny(name, CONFIG.FinisherNames) and CONFIG.M1FinisherWindup or CONFIG.M1Windup
     end
@@ -1975,12 +2028,20 @@ local function BindOwnCharacter(char)
         animator.AnimationPlayed:Connect(function(track)
             local anim = track.Animation
             local id = AnimId(anim)
-            if id and anim.Name ~= "Animation" then State.AnimNames[id] = State.AnimNames[id] or anim.Name end
-            local name = string.lower(State.AnimNames[id] or track.Name)
-            if not NameHasAny(name, { "M1" }) then return end
-            if string.find(name, "haruta") or string.find(name, "coward") then
+            if not id then return end
+            local clap = table.find(CONFIG.ClapAnimIds, id)
+            if clap then State.LastClap = { n = clap, speed = track.Speed, time = tick() } end
+            if anim.Name ~= "Animation" then State.AnimNames[id] = anim.Name end
+
+            local who = State.CharById[id]
+            if who == false then return end -- animação usada por vários personagens
+            if not who then
+                who = string.lower(State.AnimNames[id] or track.Name)
+                if not NameHasAny(who, { "M1" }) then return end
+            end
+            if string.find(who, "haruta") or string.find(who, "coward") then
                 State.DetectedChar = "haruta"
-            elseif string.find(name, "charles") or string.find(name, "mangaka") then
+            elseif string.find(who, "charles") or string.find(who, "mangaka") then
                 State.DetectedChar = "charles"
             else
                 State.DetectedChar = nil
@@ -1993,6 +2054,7 @@ local function SetupAutoDodge()
     InstallRemoteCapture()
     UserInputService.InputBegan:Connect(ArmCaptureFromInput)
     task.spawn(BuildAnimIndex)
+    LoadMeleeIds() -- depois do índice: o nome do jogo tem prioridade
 
     LocalPlayer.CharacterAdded:Connect(BindOwnCharacter)
     if LocalPlayer.Character then BindOwnCharacter(LocalPlayer.Character) end
