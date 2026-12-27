@@ -72,7 +72,8 @@ local CONFIG = {
     AttackerApproachWeight = 18,  -- bônus se o inimigo vem na sua direção
 
     -- ▸ Wall validation
-    WallLossTimeout      = 2.5,
+    UnlockOnWallLoss     = false, -- false: o lock continua atrás da parede (avisa emboscada)
+    WallLossTimeout      = 2.5,   -- só vale se UnlockOnWallLoss = true
     WallCheckInterval    = 0.15,
 
     -- ▸ CHARACTER FACING
@@ -165,49 +166,37 @@ local CONFIG = {
     -- M1 do Todo, capturado no Cobalt (chamado pelo KnitRunClient): FireServer(false, nil)
     PunchRemotePath      = { "Knit", "Knit", "Services", "TodoService", "RE", "Activated" },
     PunchArgs            = table.pack(false, nil),
-    SwapDelay            = 0.28,  -- entre o especial e o M1 (cedo demais vira fake swap)
-    SwapDelayOptions     = { 0.25, 0.26, 0.27, 0.28, 0.29, 0.30, 0.31, 0.32 }, -- botão do menu
+    SwapOnArrival        = true,  -- true: soca quando a troca te teleporta | false: por tempo
+    SwapDetectTimeout    = 0.7,   -- desiste de esperar a troca depois disso
+    SwapDelayStep        = 10,    -- ms por toque nos botões - / +
+    -- Modo por tempo. Delays tirados dos relatos (500 ms ÷ 1 / 1,5 / 2) e distâncias
+    -- estimadas: NADA aqui é confirmado, ajuste pelo menu vendo o "troca em Xs" no F9
+    SwapZones            = {
+        { name = "Perto", maxDist = 10,        ms = 250 },
+        { name = "Médio", maxDist = 20,        ms = 330 },
+        { name = "Longe", maxDist = math.huge, ms = 500 },
+    },
     SwapCooldown         = 0.5,   -- evita disparo duplo
     SwapKey              = Enum.KeyCode.H,
     DefaultSwapPos       = UDim2.new(1, -215, 0.78, 0),
 
-    -- ▸ Auto Dodge (Haruta = M1 no impacto | Charles = perfect block no impacto)
+    -- ▸ Auto Dodge
     AutoDodge            = false,
-    BlockKey             = Enum.KeyCode.F,   -- Charles bloqueia segurando F
-    BlockHoldTime        = 0.12,             -- quanto tempo segura o F no perfect block
-    -- Detecta o ataque pelo NOME da animação (ex.: "Yuji - M1_1", "Gojo - M1_2").
-    -- Casa por substring → pega o M1 de qualquer personagem sem precisar de assetid.
+    BlockKey             = Enum.KeyCode.F,
+    BlockHoldTime        = 0.25,  -- janela de perfect block relatada (não confirmada)
+    AttackAnimIds        = {},    -- ids extras de ataque: [123456789] = 0.22 (segundos até o hit)
     AttackAnimNames      = { "M1" },
-    FinisherNames        = { "M1_4", "M1_5", "Crushing" }, -- finalizadores (impacto mais lento)
-    M1Windup             = 0.22,  -- impacto do M1 (~0.20–0.23s)
-    M1FinisherWindup     = 0.32,  -- impacto do finalizador (~0.28–0.35s)
-    ReactionLead         = 0.04,  -- antecipa a reação (ping/frames)
-    DodgeRange           = 13,    -- distância máxima do inimigo pra reagir (M1 ~8x8x8 + fechada no windup)
-    DodgeCooldown        = 0.4,   -- cooldown entre esquivas
-    DodgeDebug           = false, -- imprime no console o que detecta/dispara (pra calibrar)
-    -- Janela de captura após F/clique: alguns jogos disparam o remote só no IMPACTO
-    -- (fim do windup ~0.2-0.35s), não no instante do input — por isso é ampla.
+    FinisherNames        = { "M1_4", "M1_5", "Crushing" },
+    M1Windup             = 0.22,
+    M1FinisherWindup     = 0.32,
+    ReactionLead         = 0.15,  -- reage isso ANTES do impacto (ajustável no menu)
+    ReactionLeadOptions  = { 0.04, 0.08, 0.12, 0.15, 0.18, 0.22 },
+    DodgeRange           = 13,
+    DodgeCooldown        = 0.25,
+    DodgeDebug           = false, -- imprime no F9 animações, ids, reações e dano
+    LearnAttacks         = true,  -- aprende ids de ataque pelo dano que você leva
+    LearnHits            = 2,     -- quantos hits do mesmo id até considerar ataque
     CaptureWindow        = 0.9,
-    -- Fallback: caminhos comuns dos RemoteEvents sob ReplicatedStorage.
-    -- Usado se a captura automática (hook) não aprender o remote do jogo.
-    M1RemotePaths        = {
-        { "Keybind", "Combat", "M1" },      -- provável (pasta de inputs do jogo)
-        { "Keybind", "Combat", "Attack" },
-        { "RemoteEvents", "Combat", "M1" },
-        { "Remotes", "Combat", "M1" },
-        { "Combat", "M1" },
-    },
-    BlockRemotePaths     = {
-        { "Keybind", "Combat", "Block" },   -- caminho real achado pelo usuário
-        { "RemoteEvents", "Combat", "Block" },
-        { "RemoteEvents", "Combat", "ToggleBlock" },
-        { "Remotes", "Combat", "Block" },
-        { "Remotes", "Combat", "ToggleBlock" },
-        { "Combat", "Block" },
-        { "Utils", "Damage", "BlockHit" },  -- último recurso (é registro de hit, não gatilho)
-        { "Remotes", "BuildEvent" },        -- achado pelo usuário; nome sugere não ser de combate,
-                                            -- mas fica como último recurso caso seja um dispatcher genérico
-    },
 
     -- ▸ Tema do menu (preto/cinza)
     ThemeBg              = Color3.fromRGB(18, 18, 22),
@@ -316,12 +305,17 @@ local State = {
 
     -- Auto dodge
     DodgeChar            = "auto",   -- "auto" | "haruta" | "charles"
+    DetectedChar         = nil,      -- descoberto pelo nome do seu M1
+    DodgeActions         = { haruta = "m1", charles = "block" }, -- "m1" | "block" | "special"
     DodgeLastTime        = 0,
     DodgePending         = false,
-    M1Action             = nil,     -- remote aprendido do M1 {remote, method, args}
-    BlockAction          = nil,     -- remote aprendido do block
-    M1Candidates         = {},      -- todos os FireServer/InvokeServer vistos após o clique (debug)
-    BlockCandidates      = {},      -- idem, após apertar F
+    M1Action             = nil,      -- remote "Activated" visto logo após seu clique
+    SpecialRemote        = nil,      -- "RightActivated" do seu personagem
+    SpecialArgs          = nil,
+    AnimNames            = {},       -- id da animação → nome real
+    LearnedAttacks       = {},       -- id → segundos até o hit (aprendido)
+    AttackSamples        = {},
+    RecentAnims          = {},       -- animações inimigas recentes (correlação com dano)
 }
 
 -- ══════════════════════════════════════════════════════
@@ -617,7 +611,7 @@ local function UpdateWallCheck(dt)
     else
         State.HasLineOfSight = false
         State.WallLossTimer = State.WallLossTimer + elapsed
-        if State.WallLossTimer > CONFIG.WallLossTimeout then
+        if CONFIG.UnlockOnWallLoss and State.WallLossTimer > CONFIG.WallLossTimeout then
             Unlock()
         end
     end
@@ -1601,35 +1595,16 @@ local function BlackFlashStep()
 end
 
 -- ══════════════════════════════════════════════════════
--- AUTO DODGE (Haruta = M1 no impacto | Charles = block no impacto)
+-- AUTO DODGE (reage ao ataque: F, M1 ou especial)
 -- ══════════════════════════════════════════════════════
--- A "esquiva" é consequência: reagir no instante do golpe inimigo.
---   Haruta  → dá M1 (LMB) no impacto
---   Charles → dá block (perfect block) no impacto → o jogo esquiva
--- ►► Sem os AnimationIds/tecla de block reais, isto é um framework ajustável. ◄◄
-
--- Descobre o personagem equipado (best-effort; senão usa o escolhido no menu)
+-- "haruta" | "charles" | nil (desconhecido: usa bloqueio, que serve pra qualquer um)
 local function GetDodgeChar()
-    if State.DodgeChar == "haruta" or State.DodgeChar == "charles" then
-        return State.DodgeChar
-    end
-    -- auto: procura o nome em textos/valores do player (best-effort)
-    local found = nil
-    pcall(function()
-        local scan = {}
-        if PlayerGui then for _, d in ipairs(PlayerGui:GetDescendants()) do scan[#scan+1] = d end end
-        if LocalPlayer.Character then for _, d in ipairs(LocalPlayer.Character:GetDescendants()) do scan[#scan+1] = d end end
-        for _, d in ipairs(scan) do
-            local txt = (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text
-                or (d:IsA("StringValue") and d.Value) or nil
-            if txt then
-                local low = string.lower(txt)
-                if string.find(low, "haruta") or string.find(low, "coward") then found = "haruta"; break end
-                if string.find(low, "charles") or string.find(low, "mangaka") then found = "charles"; break end
-            end
-        end
-    end)
-    return found
+    if State.DodgeChar ~= "auto" then return State.DodgeChar end
+    return State.DetectedChar
+end
+
+local function DodgeAction()
+    return State.DodgeActions[GetDodgeChar() or "charles"]
 end
 
 -- Resolve um RemoteEvent/Function por uma lista de caminhos sob ReplicatedStorage
@@ -1642,43 +1617,6 @@ local function ResolveRemote(paths)
         end
         if node and (node:IsA("RemoteEvent") or node:IsA("RemoteFunction")) then
             return node
-        end
-    end
-    return nil
-end
-
--- Dispara em camadas: 1º remote aprendido, 2º remote por caminho comum, 3º Attribute comum.
--- Retorna a via usada (string) ou nil se nada disparou.
-local function FireAction(learned, paths, attrNames)
-    if learned and learned.remote and learned.remote.Parent then
-        local ok = pcall(function()
-            local args = learned.args
-            local a = args and { table.unpack(args, 1, args.n) } or {}
-            if learned.method == "InvokeServer" then
-                learned.remote:InvokeServer(table.unpack(a))
-            else
-                learned.remote:FireServer(table.unpack(a))
-            end
-        end)
-        if ok then return "aprendido" end
-    end
-    local r = ResolveRemote(paths)
-    if r then
-        local ok = pcall(function()
-            if r:IsA("RemoteFunction") then r:InvokeServer() else r:FireServer() end
-        end)
-        if ok then return "caminho" end
-    end
-    -- Último recurso: alguns jogos replicam bloqueio via Attribute (sem remote)
-    if attrNames and LocalPlayer.Character then
-        for _, name in ipairs(attrNames) do
-            local ok = pcall(function()
-                LocalPlayer.Character:SetAttribute(name, true)
-                task.delay(CONFIG.BlockHoldTime, function()
-                    pcall(function() LocalPlayer.Character:SetAttribute(name, false) end)
-                end)
-            end)
-            if ok then return "attribute:" .. name end
         end
     end
     return nil
@@ -1723,11 +1661,49 @@ local function SwapPunch()
     task.delay(CONFIG.SwapCooldown, function() State.SwapBusy = false end)
 end
 
--- Chamado também de dentro do hook: NÃO pode fazer namecall (obj:Metodo()) aqui
+local function SwapZone(dist)
+    for _, zone in ipairs(CONFIG.SwapZones) do
+        if dist <= zone.maxDist then return zone end
+    end
+    return CONFIG.SwapZones[#CONFIG.SwapZones]
+end
+
+-- Usa namecalls: do hook, só chamar adiado (task.defer)
 local function ScheduleSwapPunch()
-    if State.SwapBusy then return end
+    if State.SwapBusy or not State.Root then return end
     State.SwapBusy = true
-    task.delay(CONFIG.SwapDelay, SwapPunch)
+
+    local root = State.Root
+    local target = GetBFTarget()
+    local dist = target and (root.Position - target.Position).Magnitude or 15
+    local zone = SwapZone(dist)
+    local onArrival = CONFIG.SwapOnArrival
+    local threshold = math.clamp(dist * 0.5, 2.5, 5)
+    local start, last = tick(), root.Position
+    local punched, conn = false, nil
+
+    local function Punch()
+        if punched then return end
+        punched = true
+        SwapPunch()
+    end
+
+    -- Vigia o seu teleporte: é o instante da troca
+    conn = RunService.Heartbeat:Connect(function()
+        local pos = root.Position
+        local jumped = (pos - last).Magnitude >= threshold
+        last = pos
+        if not jumped and tick() - start < CONFIG.SwapDetectTimeout then return end
+        conn:Disconnect()
+        if jumped then
+            print(string.format("[Swap] troca em %.2fs (%.0f studs, %s)", tick() - start, dist, zone.name))
+        else
+            print("[Swap] não vi a troca (cancelada, ou o alvo estava colado em você)")
+        end
+        if onArrival then Punch() end
+    end)
+
+    if not onArrival then task.delay(zone.ms / 1000, Punch) end
 end
 
 -- Botão/tecla: usa o especial E soca
@@ -1776,37 +1752,40 @@ local function InstallRemoteCapture()
     captureInstalled = true
     pcall(function()
         if not (hookmetamethod and getnamecallmethod) then
-            -- Diagnóstico crítico: mostra sempre, não só com Debug ligado
-            warn("[Dodge] executor sem hookmetamethod/getnamecallmethod — captura automática desativada. Usando apenas caminhos de remote / attribute / tecla.")
+            warn("[Lock-On] executor sem hookmetamethod: swap automático e captura de remotes desativados")
             return
         end
         local old
         old = hookmetamethod(game, "__namecall", function(self, ...)
-            -- Perfect Swap: você usou o especial → guarda os args e agenda o M1
-            if self == State.SwapRemote and not State.SwapBusy and getnamecallmethod() == "FireServer" then
-                State.SwapArgs = table.pack(...)
-                if CONFIG.DodgeDebug then
-                    local args = State.SwapArgs
-                    task.defer(function() print("[Swap][spy] RightActivated" .. DescribeArgs(args)) end)
+            -- NENHUM namecall (obj:Metodo()) antes do old(): trocaria o método da chamada original
+            local method = getnamecallmethod()
+            if method == "FireServer" or method == "InvokeServer" then
+                if method == "FireServer" then
+                    -- Perfect Swap: você usou o especial → guarda os args e agenda o M1
+                    if self == State.SwapRemote and not State.SwapBusy then
+                        State.SwapArgs = table.pack(...)
+                        if State.PerfectSwap and CONFIG.SystemEnabled then task.defer(ScheduleSwapPunch) end
+                    end
+                    if self.Name == "RightActivated" then
+                        State.SpecialRemote, State.SpecialArgs = self, table.pack(...)
+                        if CONFIG.DodgeDebug then
+                            local args = State.SpecialArgs
+                            task.defer(function() print("[Spy] RightActivated" .. DescribeArgs(args)) end)
+                        end
+                    end
                 end
-                if State.PerfectSwap and CONFIG.SystemEnabled then ScheduleSwapPunch() end
-            end
-            if ArmCapture and tick() < ArmExpiry then
-                local ok, method = pcall(getnamecallmethod)
-                if ok and (method == "FireServer" or method == "InvokeServer") then
-                    local action = { remote = self, method = method, args = table.pack(...) }
-                    local list = (ArmCapture == "m1") and State.M1Candidates or State.BlockCandidates
-                    list[#list + 1] = action
-                    -- Heurística: guarda o ÚLTIMO capturado como "aprendido" (mais perto do
-                    -- instante real da ação, já que muitos jogos disparam no impacto/soltar, não no clique)
-                    if ArmCapture == "m1" then State.M1Action = action else State.BlockAction = action end
+                if ArmCapture and tick() < ArmExpiry then
+                    local args = table.pack(...)
+                    -- M1: o "Activated" disparado logo após o clique
+                    if ArmCapture == "m1" and method == "FireServer" and self.Name == "Activated"
+                        and tick() < ArmExpiry - CONFIG.CaptureWindow + 0.2 then
+                        State.M1Action = { remote = self, args = args }
+                    end
                     if CONFIG.DodgeDebug then
-                        -- fora do hook: um namecall aqui trocaria o método da chamada original
-                        local kind, index = ArmCapture, #list
+                        local kind = ArmCapture
                         task.defer(function()
                             local nm = "?"; pcall(function() nm = self:GetFullName() end)
-                            print(string.format("[Dodge][spy] %s #%d: %s:%s%s",
-                                kind, index, nm, method, DescribeArgs(action.args)))
+                            print(string.format("[Spy] %s: %s:%s%s", kind, nm, method, DescribeArgs(args)))
                         end)
                     end
                 end
@@ -1817,128 +1796,209 @@ local function InstallRemoteCapture()
     end)
 end
 
--- Arma a captura conforme o input real do jogador (F = block, LMB = M1).
--- Janela ampla: alguns jogos disparam o remote no IMPACTO (fim do windup), não no clique.
+-- Arma a captura conforme o input real do jogador (F = block, LMB = M1)
 local function ArmCaptureFromInput(input, gpe)
     if gpe then return end
     if input.KeyCode == CONFIG.BlockKey then
         ArmCapture, ArmExpiry = "block", tick() + CONFIG.CaptureWindow
-        State.BlockCandidates = {}
-        if CONFIG.DodgeDebug then print("[Dodge][spy] armado: block (F pressionado)") end
     elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
         ArmCapture, ArmExpiry = "m1", tick() + CONFIG.CaptureWindow
-        State.M1Candidates = {}
-        if CONFIG.DodgeDebug then print("[Dodge][spy] armado: m1 (clique esquerdo)") end
     end
 end
-
-local BLOCK_ATTR_NAMES = { "Blocking", "IsBlocking", "Block", "IsBlock" }
 
 local function TriggerDodge(enemyRoot)
-    local char = GetDodgeChar()
-    if not char then return end
+    local action = DodgeAction()
     AutoFaceAttacker(enemyRoot) -- block é frontal: encara o atacante primeiro
-    if char == "haruta" then
-        local via = FireAction(State.M1Action, CONFIG.M1RemotePaths)
-        if not via then SimulateClick(); via = "clique" end
-        if CONFIG.DodgeDebug then print("[Dodge] Haruta M1 via " .. via) end
-    elseif char == "charles" then
-        local via = FireAction(State.BlockAction, CONFIG.BlockRemotePaths, BLOCK_ATTR_NAMES)
-        if not via then HoldKey(CONFIG.BlockKey, CONFIG.BlockHoldTime); via = "tecla F" end
-        if CONFIG.DodgeDebug then print("[Dodge] Charles block via " .. via) end
+
+    if action == "m1" then
+        local m1 = State.M1Action
+        local sent = m1 ~= nil and pcall(function()
+            m1.remote:FireServer(table.unpack(m1.args, 1, m1.args.n))
+        end)
+        if not sent then SimulateClick() end
+    elseif action == "special" and State.SpecialRemote then
+        pcall(function()
+            State.SpecialRemote:FireServer(table.unpack(State.SpecialArgs, 1, State.SpecialArgs.n))
+        end)
+    else
+        action = "block" -- a tecla F: o próprio jogo manda o remote certo
+        HoldKey(CONFIG.BlockKey, CONFIG.BlockHoldTime)
     end
+    if CONFIG.DodgeDebug then print("[Dodge] reagi com " .. action) end
 end
 
--- true se `name` contém algum dos padrões (case-insensitive)
+-- true se `name` tem uma palavra começando com um dos padrões ("Anim1" não conta como "M1")
 local function NameHasAny(name, patterns)
-    if not name then return false end
     local low = string.lower(name)
     for _, p in ipairs(patterns) do
-        if string.find(low, string.lower(p), 1, true) then return true end
+        if string.find(low, "%f[%a]" .. string.lower(p)) then return true end
     end
     return false
 end
 
--- Chamado quando um inimigo perto inicia um ataque: agenda a reação no impacto.
--- `windup` = tempo estimado até o hit conectar (varia por golpe/finalizador).
+-- Chamado quando um inimigo perto inicia um ataque: agenda a reação antes do impacto
 local function OnEnemyAttack(enemyRoot, windup)
     if not CONFIG.AutoDodge or State.DodgePending or not State.Root then return end
     if tick() - State.DodgeLastTime < CONFIG.DodgeCooldown then return end
-    if not GetDodgeChar() then return end
 
     local toMe = State.Root.Position - enemyRoot.Position
     local dist = toMe.Magnitude
-    if dist > CONFIG.DodgeRange then return end
     -- inimigo tem que estar virado pra mim (senão o golpe não é em mim)
     if dist > 0.1 and enemyRoot.CFrame.LookVector:Dot(toMe.Unit) < 0.2 then return end
 
-    if CONFIG.DodgeDebug then
-        print(string.format("[Dodge] ataque detectado (dist=%.1f, char=%s, windup=%.2f)",
-            dist, tostring(GetDodgeChar()), windup or CONFIG.M1Windup))
-    end
-
     State.DodgePending = true
-    local delay = math.max((windup or CONFIG.M1Windup) - CONFIG.ReactionLead, 0)
-    task.delay(delay, function()
+    task.delay(math.max(windup - CONFIG.ReactionLead, 0), function()
         State.DodgeLastTime = tick()
         TriggerDodge(enemyRoot)
         task.delay(CONFIG.DodgeCooldown, function() State.DodgePending = false end)
     end)
 end
 
--- Liga o listener de animação de ataque em cada inimigo (rebind no respawn)
+local function AnimId(animation)
+    local raw = animation and animation.AnimationId
+    return raw and tonumber(string.match(raw, "%d+"))
+end
+
+-- Animações de outros jogadores chegam sem nome; o nome real vem dos objetos do jogo
+local function IndexAnimation(obj)
+    if not obj:IsA("Animation") then return end
+    local id = AnimId(obj)
+    if id and obj.Name ~= "Animation" then State.AnimNames[id] = obj.Name end
+end
+
+local function BuildAnimIndex()
+    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do IndexAnimation(d) end
+    ReplicatedStorage.DescendantAdded:Connect(IndexAnimation)
+
+    local total, m1 = 0, 0
+    for _, name in pairs(State.AnimNames) do
+        total = total + 1
+        if NameHasAny(name, CONFIG.AttackAnimNames) then m1 = m1 + 1 end
+    end
+    print(string.format("[Dodge] %d animações com nome encontradas, %d de M1", total, m1))
+end
+
+local function OnEnemyTrack(char, track)
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root or not State.Root then return end
+    if (root.Position - State.Root.Position).Magnitude > CONFIG.DodgeRange then return end
+
+    local anim = track.Animation
+    local id = AnimId(anim)
+    local name = State.AnimNames[id] or (anim and anim.Name) or track.Name
+
+    local windup = CONFIG.AttackAnimIds[id] or State.LearnedAttacks[id]
+    if not windup and NameHasAny(name, CONFIG.AttackAnimNames) then
+        windup = NameHasAny(name, CONFIG.FinisherNames) and CONFIG.M1FinisherWindup or CONFIG.M1Windup
+    end
+
+    if CONFIG.DodgeDebug then
+        print(string.format("[Dodge][anim] %s id=%s nome=%s ataque=%s",
+            char.Name, tostring(id), name, windup and "sim" or "não"))
+    end
+
+    -- Guarda pra correlacionar com o dano (andar/correr são em loop: ignora)
+    if id and not track.Looped then
+        local list = State.RecentAnims
+        list[#list + 1] = { id = id, time = tick(), root = root, known = windup ~= nil, name = name }
+        if #list > 20 then table.remove(list, 1) end
+    end
+
+    if windup then OnEnemyAttack(root, windup) end
+end
+
+-- Levou dano: qual animação inimiga começou logo antes? Repetiu LearnHits vezes = ataque
+local function OnDamageTaken()
+    if not State.Root then return end
+    local now = tick()
+    for i = #State.RecentAnims, 1, -1 do
+        local r = State.RecentAnims[i]
+        local age = now - r.time
+        if age > 0.7 then break end
+        if age >= 0.08 and r.root.Parent
+            and (r.root.Position - State.Root.Position).Magnitude <= CONFIG.DodgeRange then
+            if CONFIG.DodgeDebug then
+                print(string.format("[Dodge][dano] %.2fs depois da anim id=%d nome=%s", age, r.id, r.name))
+            end
+            if CONFIG.LearnAttacks and not r.known then
+                local sample = State.AttackSamples[r.id]
+                if sample and math.abs(sample.windup - age) <= 0.15 then
+                    sample.hits = sample.hits + 1
+                    sample.windup = (sample.windup + age) / 2
+                else
+                    sample = { hits = 1, windup = age }
+                    State.AttackSamples[r.id] = sample
+                end
+                if sample.hits >= CONFIG.LearnHits then
+                    State.LearnedAttacks[r.id] = sample.windup
+                    print(string.format("[Dodge] aprendi um ataque: id=%d (%.2fs até o hit)", r.id, sample.windup))
+                end
+            end
+            return
+        end
+    end
+end
+
+-- O Animator pode demorar a existir depois do respawn
+local function WithAnimator(char, callback)
+    task.spawn(function()
+        local hum = char:WaitForChild("Humanoid", 10)
+        local animator = hum and hum:WaitForChild("Animator", 10)
+        if animator then callback(animator) end
+    end)
+end
+
 local dodgeAnimConns = {}
-local function BindEnemyAnimator(player)
+local function BindEnemyAnimator(player, char)
     if dodgeAnimConns[player] then
         pcall(function() dodgeAnimConns[player]:Disconnect() end)
         dodgeAnimConns[player] = nil
     end
-    local char = player.Character
-    if not char then return end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    local animator = hum and hum:FindFirstChildOfClass("Animator")
-    if not animator then return end
+    WithAnimator(char, function(animator)
+        if player.Character ~= char then return end
+        dodgeAnimConns[player] = animator.AnimationPlayed:Connect(function(track)
+            if CONFIG.AutoDodge or CONFIG.DodgeDebug then OnEnemyTrack(char, track) end
+        end)
+    end)
+end
 
-    dodgeAnimConns[player] = animator.AnimationPlayed:Connect(function(track)
-        if not CONFIG.AutoDodge then return end
-        -- As animações têm nome tipo "Yuji - M1_1" / "Gojo - M1_2".
-        -- Casa pelo nome (track e Animation), pegando o M1 de qualquer char.
-        local nm = (track and track.Name) or ""
-        local animNm = (track and track.Animation and track.Animation.Name) or ""
-        if not (NameHasAny(nm, CONFIG.AttackAnimNames) or NameHasAny(animNm, CONFIG.AttackAnimNames)) then
-            return
-        end
+local function WatchPlayer(player)
+    if player == LocalPlayer then return end
+    player.CharacterAdded:Connect(function(char) BindEnemyAnimator(player, char) end)
+    if player.Character then BindEnemyAnimator(player, player.Character) end
+end
 
-        -- Finalizador (M1_4/etc.) tem impacto mais lento
-        local isFinisher = NameHasAny(nm, CONFIG.FinisherNames) or NameHasAny(animNm, CONFIG.FinisherNames)
-        local windup = isFinisher and CONFIG.M1FinisherWindup or CONFIG.M1Windup
-
-        local root = char:FindFirstChild("HumanoidRootPart")
-        if root then OnEnemyAttack(root, windup) end
+-- Suas animações dizem com qual personagem você está
+local function BindOwnCharacter(char)
+    State.M1Action, State.SpecialRemote = nil, nil -- podem ser de outro personagem
+    WithAnimator(char, function(animator)
+        animator.AnimationPlayed:Connect(function(track)
+            local anim = track.Animation
+            local id = AnimId(anim)
+            if id and anim.Name ~= "Animation" then State.AnimNames[id] = State.AnimNames[id] or anim.Name end
+            local name = string.lower(State.AnimNames[id] or track.Name)
+            if not NameHasAny(name, { "M1" }) then return end
+            if string.find(name, "haruta") or string.find(name, "coward") then
+                State.DetectedChar = "haruta"
+            elseif string.find(name, "charles") or string.find(name, "mangaka") then
+                State.DetectedChar = "charles"
+            else
+                State.DetectedChar = nil
+            end
+        end)
     end)
 end
 
 local function SetupAutoDodge()
-    -- Aprende o remote do block/M1 observando você usar (hook) + arma pela sua tecla/clique
     InstallRemoteCapture()
     UserInputService.InputBegan:Connect(ArmCaptureFromInput)
+    task.spawn(BuildAnimIndex)
 
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LocalPlayer then
-            BindEnemyAnimator(p)
-            p.CharacterAdded:Connect(function()
-                task.wait(0.3)
-                BindEnemyAnimator(p)
-            end)
-        end
-    end
-    Players.PlayerAdded:Connect(function(p)
-        if p == LocalPlayer then return end
-        p.CharacterAdded:Connect(function()
-            task.wait(0.3)
-            BindEnemyAnimator(p)
-        end)
-    end)
+    LocalPlayer.CharacterAdded:Connect(BindOwnCharacter)
+    if LocalPlayer.Character then BindOwnCharacter(LocalPlayer.Character) end
+
+    for _, p in ipairs(Players:GetPlayers()) do WatchPlayer(p) end
+    Players.PlayerAdded:Connect(WatchPlayer)
 end
 
 -- ══════════════════════════════════════════════════════
@@ -1962,6 +2022,7 @@ local function SetupAutoLockOnHit()
 
         -- Feedback de dano sempre
         TriggerDamageShake()
+        OnDamageTaken() -- o Dodge aprende/mede os ataques que te acertam
 
         -- Já lockado: mantém o alvo, mas sinaliza o segundo atacante (seta 2v1)
         if State.IsLocked then
@@ -2184,8 +2245,24 @@ local function AutoBFLabel()
     return State.AutoBF and "Auto BF (com lock): ON" or "Auto BF (com lock): OFF"
 end
 
-local function SwapDelayLabel()
-    return string.format("Delay do M1: %.2fs", CONFIG.SwapDelay)
+local function SwapModeLabel()
+    return CONFIG.SwapOnArrival and "Soco: na troca" or "Soco: por tempo"
+end
+
+local function ZoneLabel(zone)
+    return string.format("%s: %.2fs", zone.name, zone.ms / 1000)
+end
+
+local function DodgeActionLabel()
+    local who = GetDodgeChar()
+    local names = { block = "F (bloqueio)", m1 = "M1", special = "Especial" }
+    if not who then return "Ação: F (bloqueio)" end
+    local label = who == "haruta" and "Haruta: " or "Charles: "
+    return label .. names[State.DodgeActions[who]]
+end
+
+local function LeadLabel()
+    return string.format("Reagir %.2fs antes", CONFIG.ReactionLead)
 end
 
 local function BuildUI()
@@ -2371,12 +2448,38 @@ local function BuildUI()
     local btnSwap = MakeHubButton(pageBF,
         State.PerfectSwap and "Perfect Swap: ON" or "Perfect Swap: OFF",
         State.PerfectSwap and ON or OFF)
-    local btnSwapDelay = MakeHubButton(pageBF, SwapDelayLabel(), CONFIG.ThemePanelLight)
+    local btnSwapMode = MakeHubButton(pageBF, SwapModeLabel(), CONFIG.ThemePanelLight)
+
+    -- Linha [-] valor [+]
+    local function MakeStepper(page, getText, onStep)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -6, 0, 30)
+        row.BackgroundTransparency = 1
+        row.Parent = page
+        local function Part(text, position, size)
+            local b = MakeHubButton(row, text, CONFIG.ThemePanelLight)
+            b.Position, b.Size = position, size
+            return b
+        end
+        local minus = Part("-", UDim2.new(0, 0, 0, 0), UDim2.new(0, 34, 1, 0))
+        local middle = Part(getText(), UDim2.new(0, 38, 0, 0), UDim2.new(1, -76, 1, 0))
+        local plus = Part("+", UDim2.new(1, -34, 0, 0), UDim2.new(0, 34, 1, 0))
+        minus.MouseButton1Click:Connect(function() onStep(-1); middle.Text = getText() end)
+        plus.MouseButton1Click:Connect(function() onStep(1); middle.Text = getText() end)
+    end
+
+    for _, zone in ipairs(CONFIG.SwapZones) do
+        MakeStepper(pageBF, function() return ZoneLabel(zone) end, function(direction)
+            zone.ms = math.clamp(zone.ms + direction * CONFIG.SwapDelayStep, 150, 700)
+        end)
+    end
     local btnSwapShow = MakeHubButton(pageBF, "Mostrar botão Swap", CONFIG.ThemePanelLight)
 
     -- ── Aba Dodge ──
     local dodgeLabels = { auto = "Auto", haruta = "Haruta", charles = "Charles" }
     local btnDodgeChar = MakeHubButton(pageDodge, "Char: " .. dodgeLabels[State.DodgeChar], CONFIG.ThemePanelLight)
+    local btnDodgeAction = MakeHubButton(pageDodge, DodgeActionLabel(), CONFIG.ThemePanelLight)
+    local btnDodgeLead = MakeHubButton(pageDodge, LeadLabel(), CONFIG.ThemePanelLight)
     local btnAutoDodge = MakeHubButton(pageDodge,
         CONFIG.AutoDodge and "Auto Dodge: ON" or "Auto Dodge: OFF",
         CONFIG.AutoDodge and ON or OFF)
@@ -2713,11 +2816,9 @@ local function BuildUI()
         end
     end)
 
-    btnSwapDelay.MouseButton1Click:Connect(function()
-        local options = CONFIG.SwapDelayOptions
-        local i = table.find(options, CONFIG.SwapDelay) or 0
-        CONFIG.SwapDelay = options[(i % #options) + 1]
-        btnSwapDelay.Text = SwapDelayLabel()
+    btnSwapMode.MouseButton1Click:Connect(function()
+        CONFIG.SwapOnArrival = not CONFIG.SwapOnArrival
+        btnSwapMode.Text = SwapModeLabel()
     end)
 
     btnSwapShow.MouseButton1Click:Connect(function()
@@ -2737,6 +2838,23 @@ local function BuildUI()
         for k, v in ipairs(order) do if v == State.DodgeChar then i = k break end end
         State.DodgeChar = order[(i % #order) + 1]
         btnDodgeChar.Text = "Char: " .. dodgeLabels[State.DodgeChar]
+        btnDodgeAction.Text = DodgeActionLabel()
+    end)
+
+    btnDodgeAction.MouseButton1Click:Connect(function()
+        local who = GetDodgeChar()
+        if who then
+            local other = who == "haruta" and "m1" or "special"
+            State.DodgeActions[who] = State.DodgeActions[who] == "block" and other or "block"
+        end
+        btnDodgeAction.Text = who and DodgeActionLabel() or "Escolha o Char antes"
+    end)
+
+    btnDodgeLead.MouseButton1Click:Connect(function()
+        local options = CONFIG.ReactionLeadOptions
+        local i = table.find(options, CONFIG.ReactionLead) or 0
+        CONFIG.ReactionLead = options[(i % #options) + 1]
+        btnDodgeLead.Text = LeadLabel()
     end)
 
     btnAutoDodge.MouseButton1Click:Connect(function()
@@ -2980,7 +3098,7 @@ local function Init()
     print("  ✦ Side Dash (Z/C) — contorna pras costas do alvo")
     print("  ✦ Auto Black Flash (V/botão) — teleporte pras costas + combo do 3")
     print("  ✦ Perfect Swap Todo (H/botão/auto) — especial + M1")
-    print("  ✦ Auto Dodge (Haruta=M1 / Charles=block F) — aba Dodge")
+    print("  ✦ Auto Dodge (F / M1 / Especial) — aba Dodge")
     print("  ✦ 2v1: seta aponta o segundo atacante")
     print("══════════════════════════════════════════════════")
 end
